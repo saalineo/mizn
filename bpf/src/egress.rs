@@ -10,8 +10,8 @@ use crate::headers::{EthernetHeader, IcmpHeader, Ipv4Header, Ipv6Header, TcpHead
 use crate::maps::PORT_SCAN_TX;
 use crate::metrics::{update_tx_metrics, update_tx_metrics_with_sni};
 use crate::parsing::{
-    ETH_IPV4, ETH_IPV6, PROTO_ICMP, PROTO_ICMP6, PROTO_TCP, PROTO_UDP, ipv4_to_v6_mapped,
-    make_flow_key,
+    ETH_IPV4, ETH_IPV6, ETH_QINQ, ETH_VLAN, PROTO_ICMP, PROTO_ICMP6, PROTO_TCP, PROTO_UDP,
+    ipv4_to_v6_mapped, make_flow_key,
 };
 use crate::port_scan::record_probe;
 
@@ -21,11 +21,32 @@ fn load<T>(ctx: &TcContext, offset: usize) -> Result<T, ()> {
 }
 
 #[inline(always)]
+fn ethernet_payload(
+    ctx: &TcContext,
+    mut offset: usize,
+    mut ether_type: u16,
+) -> Result<(usize, u16), ()> {
+    // shortcut: stacks deeper than two VLAN tags are skipped; raise the bound if used.
+    let mut tags = 0;
+    while (ether_type == ETH_VLAN || ether_type == ETH_QINQ) && tags < 2 {
+        ether_type = u16::from_be(load(ctx, offset + 2)?);
+        offset += 4;
+        tags += 1;
+    }
+    Ok((offset, ether_type))
+}
+
+#[inline(always)]
 pub fn process_packet(ctx: &TcContext) -> Result<(), ()> {
     let eth: EthernetHeader = load(ctx, 0)?;
-    match u16::from_be(eth.ether_type) {
-        ETH_IPV4 => process_ipv4(ctx, core::mem::size_of::<EthernetHeader>()),
-        ETH_IPV6 => process_ipv6(ctx, core::mem::size_of::<EthernetHeader>()),
+    let (offset, ether_type) = ethernet_payload(
+        ctx,
+        core::mem::size_of::<EthernetHeader>(),
+        u16::from_be(eth.ether_type),
+    )?;
+    match ether_type {
+        ETH_IPV4 => process_ipv4(ctx, offset),
+        ETH_IPV6 => process_ipv6(ctx, offset),
         _ => Ok(()),
     }
 }
@@ -38,6 +59,9 @@ fn process_ipv4(ctx: &TcContext, ip_offset: usize) -> Result<(), ()> {
     if ihl < core::mem::size_of::<Ipv4Header>() {
         return Err(());
     }
+    if u16::from_be(ip.fragment_offset) & 0x1fff != 0 {
+        return Ok(());
+    }
 
     let src_ip = ipv4_to_v6_mapped(ip.source_address);
     let dst_ip = ipv4_to_v6_mapped(ip.destination_address);
@@ -47,10 +71,36 @@ fn process_ipv4(ctx: &TcContext, ip_offset: usize) -> Result<(), ()> {
 #[inline(always)]
 fn process_ipv6(ctx: &TcContext, ip_offset: usize) -> Result<(), ()> {
     let ip: Ipv6Header = load(ctx, ip_offset)?;
+    let mut protocol = ip.next_header;
+    let mut offset = ip_offset + core::mem::size_of::<Ipv6Header>();
+    // shortcut: chains deeper than six extension headers are skipped; raise the bound if used.
+    let mut headers = 0;
+    while matches!(protocol, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140) && headers < 6 {
+        let fields: [u8; 2] = load(ctx, offset)?;
+        let length = match protocol {
+            44 => {
+                if u16::from_be(load::<u16>(ctx, offset + 2)?) & 0xfff8 != 0 {
+                    return Ok(());
+                }
+                8
+            }
+            51 => (fields[1] as usize + 2) * 4,
+            _ => (fields[1] as usize + 1) * 8,
+        };
+        if offset + length > ctx.len() as usize {
+            return Ok(());
+        }
+        protocol = fields[0];
+        offset += length;
+        headers += 1;
+    }
+    if matches!(protocol, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140) {
+        return Ok(());
+    }
     process_transport(
         ctx,
-        ip_offset + core::mem::size_of::<Ipv6Header>(),
-        ip.next_header,
+        offset,
+        protocol,
         ip.source_address,
         ip.destination_address,
     )
@@ -69,7 +119,9 @@ fn process_transport(
         PROTO_TCP => {
             let tcp: TcpHeader = load(ctx, offset)?;
             let header_len = ((tcp.data_offset_reserved >> 4) as usize) << 2;
-            if header_len < core::mem::size_of::<TcpHeader>() {
+            if header_len < core::mem::size_of::<TcpHeader>()
+                || offset + header_len > ctx.len() as usize
+            {
                 return Err(());
             }
             (
