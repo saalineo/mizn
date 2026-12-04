@@ -4,43 +4,87 @@
 //! inspect a complete name in the current packet; they intentionally do not
 //! attempt TCP reassembly in eBPF.
 
+use core::ffi::c_void;
+
+use aya_ebpf::helpers::{bpf_skb_load_bytes, bpf_xdp_get_buff_len, bpf_xdp_load_bytes};
 use aya_ebpf::programs::{TcContext, XdpContext};
+use mizn_common::names::{
+    MAX_DNS_WIRE_LEN, NAME_CAPACITY, NameScratch, SCRATCH_BUF_LEN, copy_validated_name,
+    parse_dns_qname, parse_http_host,
+};
 
-use crate::parsing::{ptr_at, PORT_DNS, PORT_HTTP, PROTO_TCP, PROTO_UDP};
+use crate::maps::NAME_SCRATCH;
+use crate::parsing::{PORT_DNS, PORT_HTTP, PROTO_TCP, PROTO_UDP};
 
-const NAME_CAPACITY: usize = 64;
+// shortcut: skip records over 18 KiB, raise the cap if larger ClientHellos are needed.
+const MAX_TLS_RECORD_LEN: usize = 18_432;
+// shortcut: inspect only the first sixteen extensions, raise if SNI commonly appears later.
 const MAX_TLS_EXTENSIONS: usize = 16;
-const MAX_SERVER_NAMES: usize = 8;
-const MAX_DNS_LABELS: usize = 16;
-const MAX_HTTP_SCAN: usize = 512;
+// shortcut: inspect only the first server name, raise if clients need later entries.
+const MAX_SERVER_NAMES: usize = 1;
 
-trait PacketReader {
-    fn byte_at(&self, offset: usize) -> Option<u8>;
+trait PacketSource {
+    fn packet_len(&self) -> usize;
+    fn scratch_index(&self) -> u32;
+    unsafe fn load_bytes_raw(&self, offset: u32, dst: *mut c_void, len: u32) -> bool;
+
+    #[inline(always)]
+    fn load_fixed<const N: usize>(&self, offset: usize, dst: &mut [u8; N]) -> bool {
+        let Ok(offset) = u32::try_from(offset) else {
+            return false;
+        };
+        let Ok(len) = u32::try_from(N) else {
+            return false;
+        };
+        // SAFETY: `dst` points to `N` writable bytes on the caller stack.
+        unsafe { self.load_bytes_raw(offset, dst.as_mut_ptr().cast(), len) }
+    }
 }
 
-struct XdpReader<'a> {
+struct XdpSource<'a> {
     ctx: &'a XdpContext,
 }
 
-impl PacketReader for XdpReader<'_> {
+impl PacketSource for XdpSource<'_> {
     #[inline(always)]
-    fn byte_at(&self, offset: usize) -> Option<u8> {
-        unsafe { ptr_at::<u8>(self.ctx, offset).ok().map(|ptr| *ptr) }
+    fn packet_len(&self) -> usize {
+        // SAFETY: `self.ctx.ctx` is a live `xdp_md` pointer for the hook invocation.
+        unsafe { bpf_xdp_get_buff_len(self.ctx.ctx) as usize }
+    }
+
+    #[inline(always)]
+    fn scratch_index(&self) -> u32 {
+        0
+    }
+
+    #[inline(always)]
+    unsafe fn load_bytes_raw(&self, offset: u32, dst: *mut c_void, len: u32) -> bool {
+        unsafe { bpf_xdp_load_bytes(self.ctx.ctx, offset, dst, len) == 0 }
     }
 }
 
-struct TcReader<'a> {
+struct TcSource<'a> {
     ctx: &'a TcContext,
 }
 
-impl PacketReader for TcReader<'_> {
+impl PacketSource for TcSource<'_> {
     #[inline(always)]
-    fn byte_at(&self, offset: usize) -> Option<u8> {
-        self.ctx.load(offset).ok()
+    fn packet_len(&self) -> usize {
+        self.ctx.len() as usize
+    }
+
+    #[inline(always)]
+    fn scratch_index(&self) -> u32 {
+        1
+    }
+
+    #[inline(always)]
+    unsafe fn load_bytes_raw(&self, offset: u32, dst: *mut c_void, len: u32) -> bool {
+        unsafe { bpf_skb_load_bytes(self.ctx.skb.skb.cast(), offset, dst, len) == 0 }
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 pub unsafe fn extract_xdp_hostname(
     ctx: &XdpContext,
     protocol: u8,
@@ -48,10 +92,10 @@ pub unsafe fn extract_xdp_hostname(
     payload_off: usize,
     output: &mut [u8; NAME_CAPACITY],
 ) -> bool {
-    extract_hostname(&XdpReader { ctx }, protocol, dst_port, payload_off, output)
+    extract_hostname(&XdpSource { ctx }, protocol, dst_port, payload_off, output)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub fn extract_tc_hostname(
     ctx: &TcContext,
     protocol: u8,
@@ -59,234 +103,341 @@ pub fn extract_tc_hostname(
     payload_off: usize,
     output: &mut [u8; NAME_CAPACITY],
 ) -> bool {
-    extract_hostname(&TcReader { ctx }, protocol, dst_port, payload_off, output)
+    extract_hostname(&TcSource { ctx }, protocol, dst_port, payload_off, output)
 }
 
 #[inline(always)]
-fn add(offset: usize, length: usize) -> Option<usize> {
-    offset.checked_add(length)
-}
-
-#[inline(always)]
-fn u16_at<R: PacketReader>(reader: &R, offset: usize) -> Option<u16> {
-    let hi = reader.byte_at(offset)?;
-    let lo = reader.byte_at(add(offset, 1)?)?;
-    Some(u16::from_be_bytes([hi, lo]))
-}
-
-#[inline(always)]
-fn u24_at<R: PacketReader>(reader: &R, offset: usize) -> Option<usize> {
-    let a = reader.byte_at(offset)? as usize;
-    let b = reader.byte_at(add(offset, 1)?)? as usize;
-    let c = reader.byte_at(add(offset, 2)?)? as usize;
-    Some((a << 16) | (b << 8) | c)
-}
-
-#[inline(always)]
-fn range_is_readable<R: PacketReader>(reader: &R, start: usize, end: usize) -> bool {
-    start <= end && (start == end || reader.byte_at(end - 1).is_some())
-}
-
-#[inline(always)]
-fn copy_name<R: PacketReader>(
-    reader: &R,
-    start: usize,
-    length: usize,
-    output: &mut [u8; NAME_CAPACITY],
-) -> bool {
-    if length == 0
-        || length >= NAME_CAPACITY
-        || !range_is_readable(reader, start, add(start, length).unwrap_or(0))
-    {
-        return false;
-    }
-
-    let mut i = 0;
-    while i < length {
-        if i >= NAME_CAPACITY - 1 {
-            return false;
-        }
-        // The range was checked above. Falling back to zero can only occur if
-        // packet data changed underneath us, which does not happen in either
-        // BPF hook; it also keeps this path verifier-safe.
-        output[i] = reader.byte_at(start + i).unwrap_or(0);
-        i += 1;
-    }
-    true
-}
-
-#[inline(always)]
-fn extract_hostname<R: PacketReader>(
-    reader: &R,
+fn extract_hostname<P: PacketSource>(
+    src: &P,
     protocol: u8,
     dst_port: u16,
     payload_off: usize,
     output: &mut [u8; NAME_CAPACITY],
 ) -> bool {
-    if protocol == PROTO_TCP && extract_tls_sni(reader, payload_off, output) {
+    let Some(scratch_ptr) = NAME_SCRATCH.get_ptr_mut(src.scratch_index()) else {
+        return false;
+    };
+    // SAFETY: Each hook uses its dedicated per-CPU array slot with BH disabled.
+    let scratch = unsafe { &mut *scratch_ptr };
+    let pkt_len = src.packet_len();
+    let Ok(payload_u32) = u32::try_from(payload_off) else {
+        return false;
+    };
+    // Collapse caller-derived `payload_off` bounds into a uniform `u32` scalar so IPv4/IPv6/VXLAN
+    // paths share one verifier exploration of the name parsers.
+    // SAFETY: Each hook owns `src.scratch_index()` with BH disabled.
+    unsafe { core::ptr::write_volatile(&raw mut scratch.offset, payload_u32) };
+    let payload_off = (unsafe { core::ptr::read_volatile(&raw const scratch.offset) }) as usize;
+    if payload_off >= pkt_len {
+        return false;
+    }
+
+    if protocol == PROTO_TCP && extract_tls_sni(src, pkt_len, payload_off, scratch, output) {
         return true;
     }
     if protocol == PROTO_TCP && dst_port == PORT_HTTP {
-        return extract_http_host(reader, payload_off, output);
+        return extract_http_host(src, pkt_len, payload_off, scratch, output);
     }
     if (protocol == PROTO_UDP || protocol == PROTO_TCP) && dst_port == PORT_DNS {
-        return extract_dns_qname(reader, protocol, payload_off, output);
+        // TCP DNS prefixes the DNS message with its two-byte length field.
+        let header_skip = if protocol == PROTO_TCP { 14 } else { 12 };
+        let Some(qname) = payload_off.checked_add(header_skip) else {
+            return false;
+        };
+        return extract_dns_qname(src, pkt_len, qname, scratch, output);
     }
     false
 }
 
+#[inline(always)]
+fn load_at<P: PacketSource, const N: usize>(
+    src: &P,
+    base_off: usize,
+    dst_off: usize,
+    scratch: &mut NameScratch,
+) -> bool {
+    if N > SCRATCH_BUF_LEN {
+        return false;
+    }
+    let dst_off = dst_off & 0xff;
+    if dst_off > SCRATCH_BUF_LEN - N {
+        return false;
+    }
+    let Some(pkt_off) = base_off.checked_add(dst_off) else {
+        return false;
+    };
+    let Ok(pkt_off) = u32::try_from(pkt_off) else {
+        return false;
+    };
+    // SAFETY: `dst_off <= SCRATCH_BUF_LEN - N` guarantees `[dst_off .. dst_off + N]` lies within `scratch.buf`.
+    unsafe {
+        let dst = scratch.buf.as_mut_ptr().add(dst_off).cast();
+        src.load_bytes_raw(pkt_off, dst, N as u32)
+    }
+}
+
+#[inline(always)]
+fn load_bucket<P: PacketSource, const N: usize>(
+    src: &P,
+    base_off: usize,
+    avail: usize,
+    scratch: &mut NameScratch,
+) -> bool {
+    if !load_at::<P, N>(src, base_off, 0, scratch) {
+        return false;
+    }
+    if avail <= N {
+        return true;
+    }
+    // Masking keeps the tail offset bounded to `[0, N - 1]` so the verifier accepts
+    // the second overlapping constant-size load without binary-chunk branching.
+    let tail = (avail - N) & (N - 1);
+    load_at::<P, N>(src, base_off, tail, scratch)
+}
+
+/// Copy `avail` (`1..=SCRATCH_BUF_LEN`) bytes from `offset` into `scratch.buf` using
+/// at most two overlapping constant-size helper calls so verifier paths stay linear.
+#[inline(never)]
+fn load_window<P: PacketSource>(
+    src: &P,
+    pkt_len: usize,
+    offset: usize,
+    max_len: usize,
+    scratch: &mut NameScratch,
+) -> bool {
+    if offset >= pkt_len || max_len == 0 || max_len > SCRATCH_BUF_LEN {
+        return false;
+    }
+    let avail = core::cmp::min(max_len, pkt_len - offset);
+    if avail == 0 {
+        return false;
+    }
+    if avail == SCRATCH_BUF_LEN {
+        load_at::<P, SCRATCH_BUF_LEN>(src, offset, 0, scratch)
+    } else if avail >= 128 {
+        load_bucket::<P, 128>(src, offset, avail, scratch)
+    } else if avail >= 64 {
+        load_bucket::<P, 64>(src, offset, avail, scratch)
+    } else if avail >= 32 {
+        load_bucket::<P, 32>(src, offset, avail, scratch)
+    } else if avail >= 16 {
+        load_bucket::<P, 16>(src, offset, avail, scratch)
+    } else if avail >= 8 {
+        load_bucket::<P, 8>(src, offset, avail, scratch)
+    } else if avail >= 4 {
+        load_bucket::<P, 4>(src, offset, avail, scratch)
+    } else if avail >= 2 {
+        load_bucket::<P, 2>(src, offset, avail, scratch)
+    } else {
+        load_at::<P, 1>(src, offset, 0, scratch)
+    }
+}
+
 /// Extract a host_name from a TLS ClientHello server_name extension. TLS is
 /// recognized by its record type instead of assuming it is always on port 443.
-#[inline(always)]
-fn extract_tls_sni<R: PacketReader>(
-    reader: &R,
+#[inline(never)]
+fn extract_tls_sni<P: PacketSource>(
+    src: &P,
+    pkt_len: usize,
     payload: usize,
+    scratch: &mut NameScratch,
     output: &mut [u8; NAME_CAPACITY],
 ) -> bool {
-    if reader.byte_at(payload) != Some(22)
-        || reader.byte_at(add(payload, 1).unwrap_or(0)) != Some(3)
-    {
+    if payload.checked_add(9).is_none_or(|end| end > pkt_len) {
         return false;
     }
-    let record_len = match u16_at(reader, add(payload, 3).unwrap_or(0)) {
-        Some(value) => value as usize,
-        None => return false,
-    };
-    let record_end = match add(payload, 5).and_then(|start| add(start, record_len)) {
-        Some(value) if range_is_readable(reader, payload, value) => value,
-        _ => return false,
-    };
-    let handshake = match add(payload, 5) {
-        Some(value) => value,
-        None => return false,
-    };
-    if reader.byte_at(handshake) != Some(1) {
+    let mut hdr = [0u8; 9];
+    if !src.load_fixed(payload, &mut hdr) {
         return false;
     }
-    let handshake_len = match u24_at(reader, add(handshake, 1).unwrap_or(0)) {
-        Some(value) => value,
-        None => return false,
+    if hdr[0] != 22 || hdr[1] != 3 || hdr[5] != 1 {
+        return false;
+    }
+
+    let record_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    let handshake_len = ((hdr[6] as usize) << 16) | ((hdr[7] as usize) << 8) | (hdr[8] as usize);
+    if record_len > MAX_TLS_RECORD_LEN || handshake_len > MAX_TLS_RECORD_LEN {
+        return false;
+    }
+    let Some(record_end) = payload
+        .checked_add(5)
+        .and_then(|s| s.checked_add(record_len))
+    else {
+        return false;
     };
-    let handshake_body = match add(handshake, 4) {
-        Some(value) => value,
-        None => return false,
+    if record_end > pkt_len {
+        return false;
+    }
+    let Some(handshake_end) = payload
+        .checked_add(9)
+        .and_then(|s| s.checked_add(handshake_len))
+    else {
+        return false;
     };
-    let handshake_end = match add(handshake_body, handshake_len) {
-        Some(value) if value <= record_end => value,
-        _ => return false,
-    };
+    if handshake_end > record_end {
+        return false;
+    }
 
     // legacy_version (2) + random (32) + session_id length.
-    let mut offset = match add(handshake_body, 34) {
-        Some(value) => value,
-        None => return false,
+    let Some(mut offset) = payload.checked_add(9 + 34) else {
+        return false;
     };
-    let session_len = match reader.byte_at(offset) {
-        Some(value) => value as usize,
-        None => return false,
+    if offset.checked_add(1).is_none_or(|end| end > handshake_end) {
+        return false;
+    }
+    let mut len1 = [0u8; 1];
+    if !src.load_fixed(offset, &mut len1) {
+        return false;
+    }
+    let session_len = len1[0] as usize;
+    let Some(next) = offset.checked_add(1 + session_len) else {
+        return false;
     };
-    offset = match add(offset, 1 + session_len) {
-        Some(value) if value <= handshake_end => value,
-        _ => return false,
-    };
-    let cipher_len = match u16_at(reader, offset) {
-        Some(value) => value as usize,
-        None => return false,
-    };
-    offset = match add(offset, 2 + cipher_len) {
-        Some(value) if value <= handshake_end => value,
-        _ => return false,
-    };
-    let compression_len = match reader.byte_at(offset) {
-        Some(value) => value as usize,
-        None => return false,
-    };
-    offset = match add(offset, 1 + compression_len) {
-        Some(value) if value <= handshake_end => value,
-        _ => return false,
-    };
-    let extensions_len = match u16_at(reader, offset) {
-        Some(value) => value as usize,
-        None => return false,
-    };
-    offset = match add(offset, 2) {
-        Some(value) => value,
-        None => return false,
-    };
-    let extensions_end = match add(offset, extensions_len) {
-        Some(value) if value <= handshake_end => value,
-        _ => return false,
-    };
+    if next.checked_add(2).is_none_or(|end| end > handshake_end) {
+        return false;
+    }
+    offset = next;
 
+    let mut len2 = [0u8; 2];
+    if !src.load_fixed(offset, &mut len2) {
+        return false;
+    }
+    let cipher_len = u16::from_be_bytes(len2) as usize;
+    if cipher_len > MAX_TLS_RECORD_LEN {
+        return false;
+    }
+    let Some(next) = offset.checked_add(2 + cipher_len) else {
+        return false;
+    };
+    if next.checked_add(1).is_none_or(|end| end > handshake_end) {
+        return false;
+    }
+    offset = next;
+
+    if !src.load_fixed(offset, &mut len1) {
+        return false;
+    }
+    let compression_len = len1[0] as usize;
+    let Some(next) = offset.checked_add(1 + compression_len) else {
+        return false;
+    };
+    if next.checked_add(2).is_none_or(|end| end > handshake_end) {
+        return false;
+    }
+    offset = next;
+
+    if !src.load_fixed(offset, &mut len2) {
+        return false;
+    }
+    let extensions_len = u16::from_be_bytes(len2) as usize;
+    if extensions_len > MAX_TLS_RECORD_LEN {
+        return false;
+    }
+    let Some(extensions_start) = offset.checked_add(2) else {
+        return false;
+    };
+    let Some(extensions_end) = extensions_start.checked_add(extensions_len) else {
+        return false;
+    };
+    if extensions_end > handshake_end {
+        return false;
+    }
+
+    offset = extensions_start;
     let mut extension_count = 0;
-    while offset < extensions_end && extension_count < MAX_TLS_EXTENSIONS {
-        let extension_type = match u16_at(reader, offset) {
-            Some(value) => value,
-            None => return false,
-        };
-        let extension_len = match u16_at(reader, add(offset, 2).unwrap_or(0)) {
-            Some(value) => value as usize,
-            None => return false,
-        };
-        let extension_data = match add(offset, 4) {
-            Some(value) => value,
-            None => return false,
-        };
-        let next_extension = match add(extension_data, extension_len) {
-            Some(value) if value <= extensions_end => value,
-            _ => return false,
-        };
-        if extension_type == 0
-            && extract_server_name_list(reader, extension_data, next_extension, output)
-        {
-            return true;
+    while offset
+        .checked_add(4)
+        .is_some_and(|end| end <= extensions_end)
+        && extension_count < MAX_TLS_EXTENSIONS
+    {
+        let mut ext_hdr = [0u8; 4];
+        if !src.load_fixed(offset, &mut ext_hdr) {
+            return false;
         }
-        offset = next_extension;
+        let ext_type = u16::from_be_bytes([ext_hdr[0], ext_hdr[1]]);
+        let ext_len = u16::from_be_bytes([ext_hdr[2], ext_hdr[3]]) as usize;
+        if ext_len > MAX_TLS_RECORD_LEN {
+            return false;
+        }
+        let Some(ext_data) = offset.checked_add(4) else {
+            return false;
+        };
+        let Some(next_ext) = ext_data.checked_add(ext_len) else {
+            return false;
+        };
+        if next_ext > extensions_end {
+            return false;
+        }
+        if ext_type == 0 {
+            return extract_server_name_list(src, ext_data, next_ext, scratch, output);
+        }
+        offset = next_ext;
         extension_count += 1;
     }
     false
 }
 
 #[inline(always)]
-fn extract_server_name_list<R: PacketReader>(
-    reader: &R,
+fn extract_server_name_list<P: PacketSource>(
+    src: &P,
     data_start: usize,
     data_end: usize,
+    scratch: &mut NameScratch,
     output: &mut [u8; NAME_CAPACITY],
 ) -> bool {
-    let list_len = match u16_at(reader, data_start) {
-        Some(value) => value as usize,
-        None => return false,
+    if data_start.checked_add(2).is_none_or(|end| end > data_end) {
+        return false;
+    }
+    let mut len2 = [0u8; 2];
+    if !src.load_fixed(data_start, &mut len2) {
+        return false;
+    }
+    let list_len = u16::from_be_bytes(len2) as usize;
+    if list_len > MAX_TLS_RECORD_LEN {
+        return false;
+    }
+    let Some(mut offset) = data_start.checked_add(2) else {
+        return false;
     };
-    let mut offset = match add(data_start, 2) {
-        Some(value) => value,
-        None => return false,
+    let Some(list_end) = offset.checked_add(list_len) else {
+        return false;
     };
-    let list_end = match add(offset, list_len) {
-        Some(value) if value <= data_end => value,
-        _ => return false,
-    };
+    if list_end > data_end {
+        return false;
+    }
 
     let mut name_count = 0;
-    while offset < list_end && name_count < MAX_SERVER_NAMES {
-        let name_type = match reader.byte_at(offset) {
-            Some(value) => value,
-            None => return false,
+    while offset.checked_add(3).is_some_and(|end| end <= list_end) && name_count < MAX_SERVER_NAMES
+    {
+        let mut entry = [0u8; 3];
+        if !src.load_fixed(offset, &mut entry) {
+            return false;
+        }
+        let name_type = entry[0];
+        let name_len = u16::from_be_bytes([entry[1], entry[2]]) as usize;
+        if name_len > MAX_TLS_RECORD_LEN {
+            return false;
+        }
+        let Some(name_start) = offset.checked_add(3) else {
+            return false;
         };
-        let name_len = match u16_at(reader, add(offset, 1).unwrap_or(0)) {
-            Some(value) => value as usize,
-            None => return false,
+        let Some(next_name) = name_start.checked_add(name_len) else {
+            return false;
         };
-        let name_start = match add(offset, 3) {
-            Some(value) => value,
-            None => return false,
-        };
-        let next_name = match add(name_start, name_len) {
-            Some(value) if value <= list_end => value,
-            _ => return false,
-        };
+        if next_name > list_end {
+            return false;
+        }
         if name_type == 0 {
-            return copy_name(reader, name_start, name_len, output);
+            if name_len == 0 || name_len >= NAME_CAPACITY {
+                return false;
+            }
+            // Collapse `name_len` through `scratch.meta` across chunked loads.
+            unsafe { core::ptr::write_volatile(&raw mut scratch.meta, name_len as u8) };
+            if !load_window(src, next_name, name_start, name_len, scratch) {
+                return false;
+            }
+            let name_len = (unsafe { core::ptr::read_volatile(&raw const scratch.meta) }) as usize;
+            return copy_validated_name(&scratch.buf, 0, name_len, output);
         }
         offset = next_name;
         name_count += 1;
@@ -294,177 +445,54 @@ fn extract_server_name_list<R: PacketReader>(
     false
 }
 
-#[inline(always)]
-fn extract_http_host<R: PacketReader>(
-    reader: &R,
+#[inline(never)]
+fn extract_http_host<P: PacketSource>(
+    src: &P,
+    pkt_len: usize,
     payload: usize,
+    scratch: &mut NameScratch,
     output: &mut [u8; NAME_CAPACITY],
 ) -> bool {
-    let mut offset = payload;
-    let mut line_start = true;
-    let mut scanned = 0;
-    while scanned < MAX_HTTP_SCAN {
-        let byte = match reader.byte_at(offset) {
-            Some(value) => value,
-            None => return false,
-        };
-        if line_start && matches_host_header(reader, offset) {
-            let mut value_start = match add(offset, 5) {
-                Some(value) => value,
-                None => return false,
-            };
-            while matches!(reader.byte_at(value_start), Some(b' ' | b'\t')) {
-                value_start += 1;
-            }
-            let mut value_end = value_start;
-            let mut value_len = 0;
-            while value_len < NAME_CAPACITY - 1 {
-                match reader.byte_at(value_end) {
-                    Some(b'\r' | b'\n' | b' ' | b'\t') => break,
-                    Some(_) => {
-                        value_end += 1;
-                        value_len += 1;
-                    }
-                    None => return false,
-                }
-            }
-            return value_end > value_start
-                && copy_name(reader, value_start, value_end - value_start, output);
-        }
-        line_start = byte == b'\n';
-        offset += 1;
-        scanned += 1;
+    if payload >= pkt_len {
+        return false;
     }
-    false
+    let avail = core::cmp::min(SCRATCH_BUF_LEN, pkt_len - payload);
+    if avail < 6 {
+        return false;
+    }
+    if !load_window(src, pkt_len, payload, SCRATCH_BUF_LEN, scratch) {
+        return false;
+    }
+    if avail < SCRATCH_BUF_LEN {
+        // Place a single NUL sentinel after the loaded bytes so `parse_http_host` stops at `avail`
+        // without running a 256-byte memset loop.
+        scratch.buf[avail & 0xff] = 0;
+    }
+    parse_http_host(scratch, output)
 }
 
-#[inline(always)]
-fn matches_host_header<R: PacketReader>(reader: &R, offset: usize) -> bool {
-    matches!(reader.byte_at(offset), Some(b'h' | b'H'))
-        && matches!(
-            reader.byte_at(add(offset, 1).unwrap_or(0)),
-            Some(b'o' | b'O')
-        )
-        && matches!(
-            reader.byte_at(add(offset, 2).unwrap_or(0)),
-            Some(b's' | b'S')
-        )
-        && matches!(
-            reader.byte_at(add(offset, 3).unwrap_or(0)),
-            Some(b't' | b'T')
-        )
-        && reader.byte_at(add(offset, 4).unwrap_or(0)) == Some(b':')
-}
-
-#[inline(always)]
-fn extract_dns_qname<R: PacketReader>(
-    reader: &R,
-    protocol: u8,
-    payload: usize,
+#[inline(never)]
+fn extract_dns_qname<P: PacketSource>(
+    src: &P,
+    pkt_len: usize,
+    qname: usize,
+    scratch: &mut NameScratch,
     output: &mut [u8; NAME_CAPACITY],
 ) -> bool {
-    // TCP DNS prefixes the DNS message with its two-byte length field.
-    let dns = if protocol == PROTO_TCP {
-        match add(payload, 2) {
-            Some(value) => value,
-            None => return false,
-        }
-    } else {
-        payload
-    };
-    let qname = match add(dns, 12) {
-        Some(value) => value,
-        None => return false,
-    };
-    let name_len = match dns_name_length(reader, qname) {
-        Some(value) => value,
-        None => return false,
-    };
-    copy_dns_name(reader, qname, name_len, output)
-}
-
-/// Returns the printable name length. Compression is deliberately rejected:
-/// standard client queries do not need it, and accepting it would require a
-/// pointer-following parser with more verifier state.
-#[inline(always)]
-fn dns_name_length<R: PacketReader>(reader: &R, mut offset: usize) -> Option<usize> {
-    let mut labels = 0;
-    let mut total = 0;
-    loop {
-        if labels >= MAX_DNS_LABELS {
-            return None;
-        }
-        let label_len = reader.byte_at(offset)? as usize;
-        if label_len == 0 {
-            return (total > 0).then_some(total);
-        }
-        if label_len > 63 || (label_len & 0xc0) != 0 {
-            return None;
-        }
-        let label_start = add(offset, 1)?;
-        let label_end = add(label_start, label_len)?;
-        if !range_is_readable(reader, label_start, label_end) {
-            return None;
-        }
-        total = add(total, label_len)?;
-        if labels > 0 {
-            total = add(total, 1)?;
-        }
-        if total >= NAME_CAPACITY {
-            return None;
-        }
-        offset = label_end;
-        labels += 1;
+    if qname >= pkt_len {
+        return false;
     }
-}
-
-#[inline(always)]
-fn copy_dns_name<R: PacketReader>(
-    reader: &R,
-    mut offset: usize,
-    expected_len: usize,
-    output: &mut [u8; NAME_CAPACITY],
-) -> bool {
-    let mut labels = 0;
-    let mut written = 0;
-    loop {
-        if labels >= MAX_DNS_LABELS {
-            return false;
-        }
-        let label_len = match reader.byte_at(offset) {
-            Some(value) => value as usize,
-            None => return false,
-        };
-        if label_len == 0 {
-            return written == expected_len;
-        }
-        let label_start = match add(offset, 1) {
-            Some(value) => value,
-            None => return false,
-        };
-        if labels > 0 {
-            if written >= NAME_CAPACITY - 1 {
-                return false;
-            }
-            output[written] = b'.';
-            written += 1;
-        }
-        let mut i = 0;
-        while i < label_len {
-            if written >= NAME_CAPACITY - 1 {
-                return false;
-            }
-            output[written] = match reader.byte_at(label_start + i) {
-                Some(value) => value,
-                None => return false,
-            };
-            written += 1;
-            i += 1;
-        }
-        offset = match add(label_start, label_len) {
-            Some(value) => value,
-            None => return false,
-        };
-        labels += 1;
+    let avail = core::cmp::min(MAX_DNS_WIRE_LEN, pkt_len - qname);
+    if avail < 2 {
+        return false;
     }
+
+    // Collapse `avail` through `scratch.meta` so chunked loading does not split downstream states.
+    // SAFETY: `scratch` is a valid per-CPU array slot.
+    unsafe { core::ptr::write_volatile(&raw mut scratch.meta, avail as u8) };
+    if !load_window(src, pkt_len, qname, avail, scratch) {
+        return false;
+    }
+    let avail = (unsafe { core::ptr::read_volatile(&raw const scratch.meta) }) as usize;
+    parse_dns_qname(scratch, avail, output)
 }

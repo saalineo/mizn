@@ -18,10 +18,16 @@ pub fn record_probe(
         return;
     }
 
-    let key = ScanKey {
-        source_ip,
-        destination_port,
-        _alignment_padding: [0; 6],
+    let mut key_uninit = core::mem::MaybeUninit::<ScanKey>::uninit();
+    let ptr = key_uninit.as_mut_ptr();
+    let dp_bytes = destination_port.to_ne_bytes();
+    let tail = u64::from_ne_bytes([dp_bytes[0], dp_bytes[1], 0, 0, 0, 0, 0, 0]);
+    // SAFETY: `ScanKey` is `#[repr(C)]` (`source_ip: [u8; 16]`, `destination_port: u16`, `_alignment_padding: [u8; 6]`),
+    // so writing `source_ip` plus the 8-byte `tail` word initializes every field and padding byte.
+    let key = unsafe {
+        (*ptr).source_ip = source_ip;
+        core::ptr::write_unaligned((ptr as *mut u8).add(16).cast::<u64>(), tail);
+        key_uninit.assume_init()
     };
     let observation = ScanObservation {
         last_seen_ns: unsafe { bpf_ktime_get_ns() },

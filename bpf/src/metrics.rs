@@ -1,40 +1,46 @@
-use crate::maps::{FLOW_METRICS_RX, FLOW_METRICS_TX};
+use crate::maps::{EMPTY_METRICS, FLOW_METRICS_RX, FLOW_METRICS_TX};
 use crate::parsing::names::{extract_tc_hostname, extract_xdp_hostname};
+use crate::parsing::{PORT_DNS, PROTO_TCP, PROTO_UDP};
+use aya_ebpf::maps::LruPerCpuHashMap;
 use aya_ebpf::programs::{TcContext, XdpContext};
 use mizn_common::bpf::{FlowKey, FlowMetrics};
 
-// Avoid compiler-generated memset calls. bpf-linker rejects memset in eBPF
-// programs, so initialize every field explicitly.
 #[inline(always)]
-unsafe fn new_metrics(bytes: u64, packets: u64, tcp_flags: u8) -> FlowMetrics {
-    let mut value = core::mem::MaybeUninit::<FlowMetrics>::uninit();
-    let ptr = value.as_mut_ptr();
+fn may_carry_hostname(protocol: u8, dst_port: u16) -> bool {
+    protocol == PROTO_TCP || (protocol == PROTO_UDP && dst_port == PORT_DNS)
+}
 
-    (*ptr).bytes = bytes;
-    (*ptr).packets = packets;
-    (*ptr).tcp_flags = tcp_flags;
-    (*ptr)._explicit_padding_0 = 0;
-    (*ptr)._explicit_padding_1 = 0;
-    (*ptr)._explicit_padding_2 = 0;
-
-    let mut i = 0;
-    while i < 64 {
-        (*ptr).sni[i] = 0;
-        i += 1;
+#[inline(always)]
+unsafe fn insert_fresh_metrics(
+    map: &LruPerCpuHashMap<FlowKey, FlowMetrics>,
+    template_slot: u32,
+    key: &FlowKey,
+    pkt_len: u64,
+    flags: u8,
+) {
+    let Some(ptr) = EMPTY_METRICS.get_ptr_mut(template_slot) else {
+        return;
+    };
+    // SAFETY: Each hook owns a dedicated per-CPU array slot with BH disabled, and
+    // `sni` / padding bytes in `EMPTY_METRICS` remain zero-initialized from map creation.
+    unsafe {
+        (*ptr).bytes = pkt_len;
+        (*ptr).packets = 1;
+        (*ptr).tcp_flags = flags;
+        let _ = map.insert(key, &*ptr, 0);
     }
-
-    value.assume_init()
 }
 
 #[inline(always)]
 pub unsafe fn update_metrics(key: &FlowKey, pkt_len: u64, flags: u8) {
     if let Some(m) = FLOW_METRICS_RX.get_ptr_mut(key) {
-        (*m).bytes += pkt_len;
-        (*m).packets += 1;
-        (*m).tcp_flags |= flags;
+        unsafe {
+            (*m).bytes += pkt_len;
+            (*m).packets += 1;
+            (*m).tcp_flags |= flags;
+        }
     } else {
-        let fresh = new_metrics(pkt_len, 1, flags);
-        let _ = FLOW_METRICS_RX.insert(key, &fresh, 0);
+        unsafe { insert_fresh_metrics(&FLOW_METRICS_RX, 0, key, pkt_len, flags) };
     }
 }
 
@@ -49,16 +55,23 @@ pub unsafe fn update_metrics_with_sni(
     payload_off: usize,
 ) {
     if let Some(m) = FLOW_METRICS_RX.get_ptr_mut(key) {
-        (*m).bytes += pkt_len;
-        (*m).packets += 1;
-        (*m).tcp_flags |= flags;
-        if (*m).sni[0] == 0 {
-            let _ = extract_xdp_hostname(ctx, protocol, dst_port, payload_off, &mut (*m).sni);
+        unsafe {
+            (*m).bytes += pkt_len;
+            (*m).packets += 1;
+            (*m).tcp_flags |= flags;
+            if (*m).sni[0] == 0 && may_carry_hostname(protocol, dst_port) {
+                let _ = extract_xdp_hostname(ctx, protocol, dst_port, payload_off, &mut (*m).sni);
+            }
         }
     } else {
-        let mut fresh = new_metrics(pkt_len, 1, flags);
-        let _ = extract_xdp_hostname(ctx, protocol, dst_port, payload_off, &mut fresh.sni);
-        let _ = FLOW_METRICS_RX.insert(key, &fresh, 0);
+        unsafe { insert_fresh_metrics(&FLOW_METRICS_RX, 0, key, pkt_len, flags) };
+        if may_carry_hostname(protocol, dst_port)
+            && let Some(m) = FLOW_METRICS_RX.get_ptr_mut(key)
+        {
+            unsafe {
+                let _ = extract_xdp_hostname(ctx, protocol, dst_port, payload_off, &mut (*m).sni);
+            }
+        }
     }
 }
 
@@ -67,12 +80,13 @@ pub unsafe fn update_metrics_with_sni(
 #[inline(always)]
 pub unsafe fn update_tx_metrics(key: &FlowKey, pkt_len: u64, flags: u8) {
     if let Some(m) = FLOW_METRICS_TX.get_ptr_mut(key) {
-        (*m).bytes += pkt_len;
-        (*m).packets += 1;
-        (*m).tcp_flags |= flags;
+        unsafe {
+            (*m).bytes += pkt_len;
+            (*m).packets += 1;
+            (*m).tcp_flags |= flags;
+        }
     } else {
-        let fresh = new_metrics(pkt_len, 1, flags);
-        let _ = FLOW_METRICS_TX.insert(key, &fresh, 0);
+        unsafe { insert_fresh_metrics(&FLOW_METRICS_TX, 1, key, pkt_len, flags) };
     }
 }
 
@@ -90,15 +104,22 @@ pub unsafe fn update_tx_metrics_with_sni(
     payload_off: usize,
 ) {
     if let Some(m) = FLOW_METRICS_TX.get_ptr_mut(key) {
-        (*m).bytes += pkt_len;
-        (*m).packets += 1;
-        (*m).tcp_flags |= flags;
-        if (*m).sni[0] == 0 {
-            let _ = extract_tc_hostname(ctx, protocol, dst_port, payload_off, &mut (*m).sni);
+        unsafe {
+            (*m).bytes += pkt_len;
+            (*m).packets += 1;
+            (*m).tcp_flags |= flags;
+            if (*m).sni[0] == 0 && may_carry_hostname(protocol, dst_port) {
+                let _ = extract_tc_hostname(ctx, protocol, dst_port, payload_off, &mut (*m).sni);
+            }
         }
     } else {
-        let mut fresh = new_metrics(pkt_len, 1, flags);
-        let _ = extract_tc_hostname(ctx, protocol, dst_port, payload_off, &mut fresh.sni);
-        let _ = FLOW_METRICS_TX.insert(key, &fresh, 0);
+        unsafe { insert_fresh_metrics(&FLOW_METRICS_TX, 1, key, pkt_len, flags) };
+        if may_carry_hostname(protocol, dst_port)
+            && let Some(m) = FLOW_METRICS_TX.get_ptr_mut(key)
+        {
+            unsafe {
+                let _ = extract_tc_hostname(ctx, protocol, dst_port, payload_off, &mut (*m).sni);
+            }
+        }
     }
 }
