@@ -4,7 +4,6 @@ use crate::metrics::update_metrics;
 use crate::parsing::transport::{TransportArgs, handle_transport_v4};
 use crate::parsing::{PROTO_ICMP, PROTO_TCP, PROTO_UDP, make_flow_key, ptr_at};
 use aya_ebpf::{bindings::xdp_action, programs::XdpContext};
-use mizn_common::bpf::FlowKey;
 
 #[inline(always)]
 pub unsafe fn parse_ipv4(ctx: &XdpContext, ip_offset: usize, depth: u8) -> Result<u32, ()> {

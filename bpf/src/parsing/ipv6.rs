@@ -2,10 +2,49 @@ use crate::headers::{IcmpHeader, Ipv6Header};
 use crate::maps::BLOCKLIST_V6;
 use crate::metrics::update_metrics;
 use crate::parsing::transport::{TransportArgs, handle_transport_v4};
-use crate::parsing::{PROTO_ICMP6, PROTO_TCP, PROTO_UDP, make_flow_key, ptr_at};
+use crate::parsing::{
+    PROTO_ICMP6, PROTO_TCP, PROTO_UDP, collapse_pkt_offset, make_flow_key, ptr_at,
+};
 use aya_ebpf::{bindings::xdp_action, programs::XdpContext};
 use core::mem;
-use mizn_common::bpf::FlowKey;
+
+#[inline(always)]
+pub unsafe fn skip_extension_headers(
+    ctx: &XdpContext,
+    mut next: u8,
+    mut xoff: usize,
+    pkt_len: usize,
+) -> Option<(u8, usize)> {
+    // shortcut: chains deeper than six extension headers are skipped; raise the bound if used.
+    let mut headers = 0;
+    while matches!(next, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140) && headers < 6 {
+        let fields: *const [u8; 2] = unsafe { ptr_at(ctx, xoff).ok()? };
+        let following = unsafe { (*fields)[0] };
+        let hdr_len = unsafe { (*fields)[1] as usize };
+        let length = match next {
+            44 => {
+                let fragment: *const u16 = unsafe { ptr_at(ctx, xoff + 2).ok()? };
+                if u16::from_be(unsafe { *fragment }) & 0xfff8 != 0 {
+                    return None;
+                }
+                8
+            }
+            51 => (hdr_len + 2) * 4,
+            _ => (hdr_len + 1) * 8,
+        };
+        if length < 8 || length > pkt_len.saturating_sub(xoff) {
+            return None;
+        }
+        // Collapse `xoff` per header so Frag/AH/other length branches merge instead of exploring 3^6 paths.
+        xoff = collapse_pkt_offset(0, xoff + length)?;
+        next = following;
+        headers += 1;
+    }
+    if matches!(next, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140) {
+        return None;
+    }
+    Some((next, xoff))
+}
 
 #[inline(always)]
 pub unsafe fn parse_ipv6(ctx: &XdpContext, ip_offset: usize, depth: u8) -> Result<u32, ()> {
@@ -22,39 +61,19 @@ pub unsafe fn parse_ipv6(ctx: &XdpContext, ip_offset: usize, depth: u8) -> Resul
         return Ok(xdp_action::XDP_DROP);
     }
 
-    let mut next = (*ip6).next_header;
-    let mut xport = ip_offset + mem::size_of::<Ipv6Header>();
-    let pkt_len = (ctx.data_end() - ctx.data()) as u64;
+    let pkt_len = ctx.data_end() - ctx.data();
+    let Some((next, xport)) = skip_extension_headers(
+        ctx,
+        (*ip6).next_header,
+        ip_offset + mem::size_of::<Ipv6Header>(),
+        pkt_len,
+    ) else {
+        return Ok(xdp_action::XDP_PASS);
+    };
 
     let src_ip = (*ip6).source_address;
     let dst_ip = (*ip6).destination_address;
-
-    // shortcut: chains deeper than six extension headers are skipped; raise the bound if used.
-    let mut headers = 0;
-    while matches!(next, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140) && headers < 6 {
-        let fields: *const [u8; 2] = ptr_at(ctx, xport)?;
-        let following = (*fields)[0];
-        let length = match next {
-            44 => {
-                let fragment: *const u16 = ptr_at(ctx, xport + 2)?;
-                if u16::from_be(*fragment) & 0xfff8 != 0 {
-                    return Ok(xdp_action::XDP_PASS);
-                }
-                8
-            }
-            51 => ((*fields)[1] as usize + 2) * 4,
-            _ => ((*fields)[1] as usize + 1) * 8,
-        };
-        if length < 8 || xport + length > ctx.data_end() - ctx.data() {
-            return Ok(xdp_action::XDP_PASS);
-        }
-        next = following;
-        xport += length;
-        headers += 1;
-    }
-    if matches!(next, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140) {
-        return Ok(xdp_action::XDP_PASS);
-    }
+    let pkt_len = pkt_len as u64;
 
     match next {
         PROTO_TCP | PROTO_UDP => handle_transport_v4(

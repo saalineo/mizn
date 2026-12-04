@@ -7,7 +7,7 @@ use aya_ebpf::programs::TcContext;
 use mizn_common::bpf::FlowKey;
 
 use crate::headers::{EthernetHeader, IcmpHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader};
-use crate::maps::PORT_SCAN_TX;
+use crate::maps::{NAME_SCRATCH, PORT_SCAN_TX};
 use crate::metrics::{update_tx_metrics, update_tx_metrics_with_sni};
 use crate::parsing::{
     ETH_IPV4, ETH_IPV6, ETH_QINQ, ETH_VLAN, PROTO_ICMP, PROTO_ICMP6, PROTO_TCP, PROTO_UDP,
@@ -87,11 +87,22 @@ fn process_ipv6(ctx: &TcContext, ip_offset: usize) -> Result<(), ()> {
             51 => (fields[1] as usize + 2) * 4,
             _ => (fields[1] as usize + 1) * 8,
         };
-        if offset + length > ctx.len() as usize {
+        if length < 8 || length > (ctx.len() as usize).saturating_sub(offset) {
             return Ok(());
         }
+        let Ok(next_off) = u32::try_from(offset + length) else {
+            return Ok(());
+        };
+        let Some(scratch) = NAME_SCRATCH.get_ptr_mut(1) else {
+            return Ok(());
+        };
+        // Collapse `offset` per header so Frag/AH/other length branches merge instead of exploring 3^6 paths.
+        // SAFETY: TC owns `NAME_SCRATCH[1]` with BH disabled until `extract_tc_hostname` runs later.
+        offset = unsafe {
+            core::ptr::write_volatile(&raw mut (*scratch).offset, next_off);
+            core::ptr::read_volatile(&raw const (*scratch).offset) as usize
+        };
         protocol = fields[0];
-        offset += length;
         headers += 1;
     }
     if matches!(protocol, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140) {
@@ -147,6 +158,9 @@ fn process_transport(
         _ => return Ok(()),
     };
 
+    if protocol == PROTO_TCP {
+        record_probe(&PORT_SCAN_TX, 1, source_ip, destination_port, flags);
+    }
     let key: FlowKey = unsafe {
         make_flow_key(
             source_ip,
@@ -157,9 +171,6 @@ fn process_transport(
         )
     };
     unsafe {
-        if protocol == PROTO_TCP {
-            record_probe(&PORT_SCAN_TX, 1, source_ip, destination_port, flags);
-        }
         if protocol == PROTO_TCP || protocol == PROTO_UDP {
             update_tx_metrics_with_sni(
                 ctx,
