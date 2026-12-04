@@ -25,7 +25,10 @@ fn decode_state(bytes: &[u8]) -> Result<IpcState, String> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut unix_stream = match UnixStream::connect("/run/miznd.sock").await {
         Ok(s) => s,
-        Err(_) => std::process::exit(1),
+        Err(error) => {
+            eprintln!("[mizn-ui] failed to connect to /run/miznd.sock: {error}");
+            std::process::exit(1);
+        }
     };
 
     enable_raw_mode()?;

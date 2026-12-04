@@ -19,10 +19,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[miznd] Attaching XDP to interface: {iface}");
 
     let bpf_ctx = bpf_loader::BpfContext::load_and_attach(&iface)?;
+    eprintln!("[miznd] XDP and TC attached");
 
     let db = Arc::new(Mutex::new(
         crate::core::database::open("miznd_telemetry.db").expect("Failed to open SQLite db"),
     ));
+    eprintln!("[miznd] SQLite ready");
     let security_db_writes = crate::features::security_writer::start(db.clone());
 
     // Socket → PID resolver
@@ -49,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let connections = ipc_server::start_telemetry_socket()?;
     let cmd_rx = ipc_server::start_command_socket()?;
+    eprintln!("[miznd] IPC sockets ready");
 
     let ch_sender = clickhouse::try_spawn();
     if ch_sender.is_some() {
