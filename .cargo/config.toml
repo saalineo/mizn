@@ -1,2 +1,5 @@
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+PKG_CONFIG_PATH = { value = "/usr/lib/openssl-3/pkgconfig", force = false }

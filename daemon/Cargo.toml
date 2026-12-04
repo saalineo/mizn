@@ -3,6 +3,10 @@ name = "mizndaemon"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "miznd"
+path = "src/main.rs"
+
 [dependencies]
 aya = { version = "0.13.1", features = ["async_tokio"] }
 aya-log = "0.2.1"

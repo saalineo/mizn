@@ -41,7 +41,7 @@ if ! command -v bpf-linker >/dev/null 2>&1 || \
     echo "    Install it with: cargo +nightly install bpf-linker --version ${REQUIRED_BPF_LINKER_VERSION}"
     exit 1
 fi
-sudo -u "$RUN_USER" cargo run -p xtask -- build
+sudo -u "$RUN_USER" env PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" cargo run -p xtask -- build
 
 if [ ! -s "target/bpfel-unknown-none/release/mizn-ebpf" ]; then
     echo "[!] eBPF build did not produce target/bpfel-unknown-none/release/mizn-ebpf"
@@ -68,11 +68,27 @@ else
     DAEMON_LOG="$(mktemp /var/log/mizn/miznd.XXXXXX.log)"
     ./target/debug/miznd >"$DAEMON_LOG" 2>&1 &
     DAEMON_PID=$!
-    sleep 2
+    echo "[*] Daemon PID: $DAEMON_PID"
+    # XDP verification can take longer than the socket startup itself.
+    for _ in {1..600}; do
+        if [ -S "/run/miznd.sock" ]; then
+            break
+        fi
+        if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
 
-    if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
-        echo "[!] MIZN daemon exited during startup."
-        sed -n '1,120p' "$DAEMON_LOG"
+    if [ ! -S "/run/miznd.sock" ]; then
+        echo "[!] MIZN daemon did not create /run/miznd.sock during startup."
+        if kill -0 "$DAEMON_PID" 2>/dev/null; then
+            echo "[!] Daemon process is still running."
+        else
+            echo "[!] Daemon process exited before creating the socket."
+        fi
+        echo "[!] Daemon log: $DAEMON_LOG"
+        tail -n 80 "$DAEMON_LOG"
         exit 1
     fi
 
@@ -104,8 +120,7 @@ while true; do
         1)
             echo "[*] Launching Terminal UI..."
             sleep 1
-            sudo -u "$RUN_USER" ./target/debug/mizn-ui
-            if [ $? -ne 0 ]; then
+            if ! sudo -u "$RUN_USER" ./target/debug/tui; then
                 echo " [!] TUI exited with an error. Check if 'miznd' is running and socket permissions are correct."
                 sleep 2
             fi
