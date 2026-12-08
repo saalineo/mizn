@@ -9,12 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 aya = { version = "0.13.1", features = ["async_tokio"] }
-aya-log = "0.2.1"
 tokio = { version = "1.41.0", features = ["full"] }
 rkyv = { version = "0.7.46", features = ["validation", "alloc"] }
-maxminddb = { version = "0.24.0", features = ["mmap"] }
-memmap2 = "0.9.5"
-parking_lot = "0.12.3"
 procfs = "0.16.0"
 mizn-common = { path = "../lib", features = ["std"] }
 bytemuck = { version = "1.13.1", features = ["derive"] }
@@ -22,7 +18,6 @@ anyhow = "1.0"
 
 
 rusqlite = { version = "0.32", features = ["bundled"] }
-nom = "7"
 lettre = { version = "0.11", features = ["smtp-transport", "builder", "tokio1", "tokio1-native-tls"] }
 clickhouse = { version = "0.11", features = ["tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -30,5 +25,3 @@ serde_json = "1"
 hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
 hyper-tls = "0.5"
 libc = "0.2"
-pcap = "2.2.0"
-etherparse = "0.14.3"
