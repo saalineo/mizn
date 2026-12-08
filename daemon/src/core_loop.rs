@@ -286,24 +286,6 @@ pub async fn run(mut args: CoreLoopArgs) {
             global_state.push_alert(msg);
         }
 
-        let mut new_alerts = Vec::new();
-        for pm in global_state.active_process_telemetry.values() {
-            let high_bw = (pm.transmission_rate_bytes_per_second
-                + pm.reception_rate_bytes_per_second)
-                > 52_428_800; // 50MB/s
-            if high_bw {
-                let msg = format!(
-                    "High Bandwidth: {} (PID {})",
-                    pm.process_nomenclature, pm.process_identifier
-                );
-                new_alerts.push(msg);
-            }
-        }
-
-        for msg in new_alerts {
-            global_state.push_alert(msg);
-        }
-
         let _ = args.alert_tx.send(global_state.clone());
 
         if let Some(ref ch_tx) = args.ch_sender {

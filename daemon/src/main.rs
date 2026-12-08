@@ -61,11 +61,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let alert_config = alerting::AlertConfig::default();
-    let (alert_tx, alert_rx) = alerting::spawn(alert_config);
-    pcap_task::start_alert_handler(alert_rx);
-
     let (ui_alert_tx, ui_alert_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let alert_config = alerting::AlertConfig::default();
+    let (alert_tx, alert_rx) = alerting::spawn(alert_config, ui_alert_tx.clone());
+    pcap_task::start_alert_handler(alert_rx);
 
     // Honey-ports
     crate::features::honey_port::start(security_db_writes.clone(), ui_alert_tx.clone());

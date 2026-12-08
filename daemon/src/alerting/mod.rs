@@ -68,6 +68,7 @@ pub enum AlertLevel {
 
 pub fn spawn(
     config: AlertConfig,
+    ui_alert_tx: mpsc::UnboundedSender<String>,
 ) -> (
     mpsc::UnboundedSender<IpcState>,
     mpsc::UnboundedReceiver<Alert>,
@@ -106,6 +107,9 @@ pub fn spawn(
                     tokio::spawn(async move {
                         dispatch::dispatch_smtp(&smtp, &msg).await;
                     });
+                }
+                if alert.cooldown_key.starts_with("high-bandwidth:") {
+                    let _ = ui_alert_tx.send(alert.message.trim().to_string());
                 }
                 let _ = alert_tx.send(alert);
             }
