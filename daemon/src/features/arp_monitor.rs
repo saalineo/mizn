@@ -33,17 +33,25 @@ const MIN_FRAME_LEN: usize = ETH_HLEN + 28;
 /// EtherType for ARP in host byte order (used in sockaddr_ll)
 const ETH_P_ARP: u16 = 0x0806;
 
+/// Seconds after which a previously seen MAC is considered stale (legitimate failover/renewal).
+const MAC_STALE_SECS: u64 = 300;
+
 /// Spawn a dedicated OS thread that reads ARP frames from a raw socket.
-pub fn start(db_writes: SecurityWriteSender, alert_tx: tokio::sync::mpsc::UnboundedSender<String>) {
+pub fn start(
+    db_writes: SecurityWriteSender,
+    alert_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    iface: String,
+) {
     std::thread::Builder::new()
         .name("mizn-arp".into())
-        .spawn(move || run_arp_loop(db_writes, alert_tx))
+        .spawn(move || run_arp_loop(db_writes, alert_tx, iface))
         .expect("failed to spawn ARP monitor thread");
 }
 
 fn run_arp_loop(
     db_writes: SecurityWriteSender,
     alert_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    iface: String,
 ) {
     // Open raw AF_PACKET socket for ARP frames only.
     // SAFETY: libc FFI — standard socket(2) call.
@@ -62,19 +70,45 @@ fn run_arp_loop(
         return;
     }
 
-    eprintln!("[miznd][arp] ARP monitor active (raw AF_PACKET socket)");
+    if let Ok(c_iface) = std::ffi::CString::new(iface.as_str()) {
+        let ifindex = unsafe { libc::if_nametoindex(c_iface.as_ptr()) };
+        if ifindex != 0 {
+            let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+            sll.sll_family = libc::AF_PACKET as u16;
+            sll.sll_protocol = ETH_P_ARP.to_be();
+            sll.sll_ifindex = ifindex as i32;
+            let rc = unsafe {
+                libc::bind(
+                    sock,
+                    &sll as *const libc::sockaddr_ll as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                eprintln!(
+                    "[miznd][arp] Failed to bind to {iface}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        } else {
+            eprintln!("[miznd][arp] Interface {iface} not found; listening on all interfaces");
+        }
+    }
 
-    // In-memory registry: sender_ip → sender_mac
-    let mut registry: HashMap<[u8; 4], [u8; 6]> = HashMap::with_capacity(256);
+    eprintln!("[miznd][arp] ARP monitor active on {iface} (raw AF_PACKET socket)");
+
+    // In-memory registry: sender_ip → (sender_mac, last_seen_ts)
+    let mut registry: HashMap<[u8; 4], ([u8; 6], u64)> = HashMap::with_capacity(256);
     let mut buf = [0u8; 2048];
 
     loop {
         let n = unsafe { libc::recv(sock, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
-            eprintln!(
-                "[miznd][arp] recv error: {}",
-                std::io::Error::last_os_error()
-            );
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN | libc::EWOULDBLOCK)) {
+                continue;
+            }
+            eprintln!("[miznd][arp] recv error: {err}");
             break;
         }
         let frame = &buf[..n as usize];
@@ -114,7 +148,7 @@ fn run_arp_loop(
                     .unwrap_or_default()
                     .as_secs();
                 eprintln!("[miznd][arp] NEW_DEVICE_DETECTED  ip={ip_str} mac={mac_str}");
-                registry.insert(spa, sha);
+                registry.insert(spa, (sha, ts));
                 queue_write(
                     &db_writes,
                     SecurityWrite::ArpEntry {
@@ -124,17 +158,23 @@ fn run_arp_loop(
                     },
                 );
             }
-            Some(&known_mac) if known_mac != sha => {
-                // Same IP, different MAC → ARP spoofing!
+            Some(&(known_mac, _)) if known_mac == sha => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                registry.insert(spa, (sha, ts));
+            }
+            Some(&(known_mac, last_seen)) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
                 let ip_str = format!("{}.{}.{}.{}", spa[0], spa[1], spa[2], spa[3]);
                 let mac_str = format!(
                     "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     sha[0], sha[1], sha[2], sha[3], sha[4], sha[5]
                 );
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
                 let known_str = format!(
                     "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     known_mac[0],
@@ -144,30 +184,35 @@ fn run_arp_loop(
                     known_mac[4],
                     known_mac[5]
                 );
-                eprintln!(
-                    "[miznd][arp][ALERT] ARP_SPOOF_ATTACK ip={ip_str} \
-                     known_mac={known_str} attacker_mac={mac_str}"
-                );
-                // Update registry to latest MAC (could be legitimate change)
-                registry.insert(spa, sha);
-                let detail =
-                    format!("ARP_SPOOF_ATTACK: {ip_str} changed MAC {known_str}→{mac_str}");
-                let _ = alert_tx.send(detail.clone());
+                registry.insert(spa, (sha, ts));
+                if ts.saturating_sub(last_seen) <= MAC_STALE_SECS {
+                    eprintln!(
+                        "[miznd][arp][ALERT] ARP_SPOOF_ATTACK ip={ip_str} \
+                         known_mac={known_str} attacker_mac={mac_str}"
+                    );
+                    let detail =
+                        format!("ARP_SPOOF_ATTACK: {ip_str} changed MAC {known_str}→{mac_str}");
+                    let _ = alert_tx.send(detail.clone());
+                    // Log as a critical threat alert (port 0 = N/A for ARP)
+                    queue_write(
+                        &db_writes,
+                        SecurityWrite::ThreatAlert {
+                            alert_type: "ARP_SPOOF_ATTACK",
+                            attacker_ip: detail,
+                            target_port: 0,
+                        },
+                    );
+                } else {
+                    eprintln!(
+                        "[miznd][arp] MAC_FAILOVER ip={ip_str} {known_str}→{mac_str} (stale)"
+                    );
+                }
                 queue_write(
                     &db_writes,
                     SecurityWrite::ArpEntry {
                         ip: ip_str,
                         mac: mac_str,
                         last_seen: ts,
-                    },
-                );
-                // Log as a critical threat alert (port 0 = N/A for ARP)
-                queue_write(
-                    &db_writes,
-                    SecurityWrite::ThreatAlert {
-                        alert_type: "ARP_SPOOF_ATTACK",
-                        attacker_ip: detail,
-                        target_port: 0,
                     },
                 );
             }

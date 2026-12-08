@@ -71,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     crate::features::honey_port::start(security_db_writes.clone(), ui_alert_tx.clone());
 
     // ARP Monitoring (Layer 2)
-    crate::features::arp_monitor::start(security_db_writes, ui_alert_tx.clone());
+    crate::features::arp_monitor::start(security_db_writes, ui_alert_tx.clone(), iface.clone());
 
     // Core loop (eBPF flow aggregation + telemetry)
     core_loop::run(core_loop::CoreLoopArgs {
