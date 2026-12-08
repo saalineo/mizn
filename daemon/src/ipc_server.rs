@@ -128,7 +128,8 @@ where
         return Err(format!("invalid command frame length: {frame_len}"));
     }
 
-    let mut frame = vec![0u8; frame_len];
+    let mut frame = rkyv::AlignedVec::with_capacity(frame_len);
+    frame.resize(frame_len, 0);
     stream
         .read_exact(&mut frame)
         .await
