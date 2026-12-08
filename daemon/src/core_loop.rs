@@ -142,6 +142,7 @@ pub async fn run(mut args: CoreLoopArgs) {
 
         let registry = args.socket_registry.read().await;
         let mut dtx = 0u64;
+        let mut flow_events = Vec::new();
         let mut drx = 0u64;
 
         global_state
@@ -224,17 +225,14 @@ pub async fn run(mut args: CoreLoopArgs) {
                         let sni = String::from_utf8_lossy(&metrics.sni)
                             .trim_matches(char::from(0))
                             .to_string();
-                        if let Ok(conn) = args.db.lock() {
-                            let _ = database::record_flow(
-                                &conn,
-                                ts,
-                                pid,
-                                &name,
-                                delta_bytes,
-                                &sni,
-                                protocol,
-                            );
-                        }
+                        flow_events.push(database::FlowEvent {
+                            ts,
+                            pid,
+                            process: name.clone(),
+                            bytes_delta: delta_bytes,
+                            sni: sni.clone(),
+                            protocol,
+                        });
 
                         let entry = global_state
                             .active_process_telemetry
@@ -266,6 +264,12 @@ pub async fn run(mut args: CoreLoopArgs) {
                         drx += delta_bytes * (!is_tx as u64);
                     }
                 }
+            }
+        }
+
+        if !flow_events.is_empty() {
+            if let Ok(mut conn) = args.db.lock() {
+                let _ = database::record_flows(&mut conn, &flow_events);
             }
         }
 
