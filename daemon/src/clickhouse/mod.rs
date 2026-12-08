@@ -29,7 +29,12 @@ pub fn try_spawn() -> Option<mpsc::UnboundedSender<Vec<IpcProcessMetrics>>> {
             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
             for pm in &metrics_vec {
-                batch.push(row::FlowRow::from_metrics(ts, pm, "TCP"));
+                let protocol = match (pm.cumulative_bytes_udp > 0, pm.tcp_flags != 0) {
+                    (true, false) => "UDP",
+                    (true, true) => "TCP/UDP",
+                    _ => "TCP",
+                };
+                batch.push(row::FlowRow::from_metrics(ts, pm, protocol));
             }
 
             if last_flush.elapsed().as_secs() >= 10 || batch.len() > 500 {
