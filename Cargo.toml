@@ -4,6 +4,7 @@ members = [
     "daemon",
     "tui",
     "tools",
+    "gui",
 ]
 exclude = ["bpf"]
 resolver = "2"
