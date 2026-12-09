@@ -108,16 +108,30 @@ sleep 1
 show_menu() {
     echo ""
     echo "Choose your interface:"
-    echo "  1)  Launch TUI (Terminal Interface)"
-    echo "  2)  Stop Daemon and Exit"
+    echo "  1)  Launch GUI (Graphical Interface)"
+    echo "  2)  Launch TUI (Terminal Interface)"
+    echo "  3)  Stop Daemon and Exit"
     echo ""
 }
 
 while true; do
     show_menu
-    read -p "Select [1-2]: " choice
+    read -p "Select [1-3]: " choice
     case $choice in
         1)
+            echo "[*] Launching Graphical UI..."
+            sleep 1
+            if ! sudo -u "$RUN_USER" env \
+                DISPLAY="${DISPLAY:-}" \
+                WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+                XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$RUN_USER")}" \
+                DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                ./target/debug/gui; then
+                echo " [!] GUI exited with an error. Check if 'miznd' is running and display/socket permissions are correct."
+                sleep 2
+            fi
+            ;;
+        2)
             echo "[*] Launching Terminal UI..."
             sleep 1
             if ! sudo -u "$RUN_USER" ./target/debug/tui; then
@@ -125,7 +139,7 @@ while true; do
                 sleep 2
             fi
             ;;
-        2)
+        3)
             echo "[*] Shutting down MIZN daemon..."
             if [ -n "$DAEMON_PID" ]; then
                 kill "$DAEMON_PID" 2>/dev/null
@@ -136,7 +150,7 @@ while true; do
             exit 0
             ;;
         *)
-            echo "Invalid choice. Please select 1 or 2."
+            echo "Invalid choice. Please select 1, 2, or 3."
             ;;
     esac
 done
