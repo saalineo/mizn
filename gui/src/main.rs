@@ -1,17 +1,23 @@
 use iced::keyboard::{self, Key};
-use iced::widget::{button, canvas, column, container, row, scrollable, text, Space};
-use iced::{Alignment, Border, Color, Element, Length, Subscription, Task, Theme};
+use iced::mouse;
+use iced::widget::canvas::{Frame, Geometry, LineCap, LineJoin, Path, Stroke};
+use iced::widget::{button, canvas, column, container, pick_list, row, scrollable, text, Space};
+use iced::{Alignment, Border, Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme};
 use mizn_common::ipc::{IPC_STATE_MAX_FRAME_SIZE, IpcState};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 
+mod fonts;
 mod graph;
 mod state;
+mod theme;
 mod utils;
 
+use fonts::FontPreset;
 use graph::ThroughputGraph;
-use state::{AppState, ViewMode, decode_state};
+use state::{AppState, GraphType, ViewMode, decode_state};
+use theme::{accent_color, danger_color, muted_text, panel_border, panel_style, rx_color, tx_color};
 use utils::{format_bytes, format_rate};
 
 #[derive(Debug, Clone)]
@@ -19,6 +25,16 @@ enum Message {
     TelemetryReceived(IpcState),
     TelemetryDisconnected(String),
     SwitchView(ViewMode),
+    ToggleCustomization,
+    ToggleGraphTypes,
+    SelectTheme(Theme),
+    CycleTheme(isize),
+    SelectFont(FontPreset),
+    CycleFont(isize),
+    AdjustFontSize(i16),
+    SelectGraphType(GraphType),
+    CycleGraphType(isize),
+    ResetCustomization,
     SelectRow(usize),
     BlockTopIp,
     UnblockLastIp,
@@ -31,7 +47,15 @@ enum Message {
 
 fn main() -> iced::Result {
     iced::application("MIZN · Kernel Network Monitor", update, view)
-        .theme(|_| Theme::TokyoNightStorm)
+        .font(fonts::UI_REGULAR_BYTES)
+        .font(fonts::UI_SEMIBOLD_BYTES)
+        .font(fonts::UI_BOLD_BYTES)
+        .font(fonts::FIRA_REGULAR_BYTES)
+        .font(fonts::FIRA_SEMIBOLD_BYTES)
+        .font(fonts::ADWAITA_REGULAR_BYTES)
+        .font(fonts::ADWAITA_BOLD_BYTES)
+        .default_font(fonts::FontPreset::default().font_set().ui)
+        .theme(|state: &AppState| state.theme.clone())
         .subscription(subscription)
         .window_size((1280.0, 800.0))
         .run_with(|| (AppState::new(), Task::none()))
@@ -43,6 +67,8 @@ fn subscription(_state: &AppState) -> Subscription<Message> {
         Key::Character("1") => Some(Message::SwitchView(ViewMode::Default)),
         Key::Character("2") => Some(Message::SwitchView(ViewMode::Table)),
         Key::Character("3") => Some(Message::SwitchView(ViewMode::Graph)),
+        Key::Character("c") | Key::Character("C") => Some(Message::ToggleCustomization),
+        Key::Character("g") | Key::Character("G") => Some(Message::CycleGraphType(1)),
         Key::Character("b") | Key::Character("B") => Some(Message::BlockTopIp),
         Key::Character("u") | Key::Character("U") => Some(Message::UnblockLastIp),
         Key::Character("k") | Key::Character("K") => Some(Message::KillSelected),
@@ -116,6 +142,16 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
             state.status_message = msg;
         }
         Message::SwitchView(mode) => state.view_mode = mode,
+        Message::ToggleCustomization => state.show_customization = !state.show_customization,
+        Message::ToggleGraphTypes => state.show_graph_types = !state.show_graph_types,
+        Message::SelectTheme(theme) => state.set_theme(theme),
+        Message::CycleTheme(delta) => state.cycle_theme(delta),
+        Message::SelectFont(preset) => state.set_font_preset(preset),
+        Message::CycleFont(delta) => state.cycle_font(delta),
+        Message::AdjustFontSize(delta) => state.adjust_font_size(delta),
+        Message::SelectGraphType(graph_type) => state.set_graph_type(graph_type),
+        Message::CycleGraphType(delta) => state.cycle_graph_type(delta),
+        Message::ResetCustomization => state.reset_customization(),
         Message::SelectRow(idx) => state.selected_index = idx,
         Message::BlockTopIp => state.block_top_ip(),
         Message::UnblockLastIp => state.unblock_last_ip(),
@@ -161,77 +197,102 @@ fn view(state: &AppState) -> Element<'_, Message> {
             .into(),
     };
 
-    container(
-        column![header, body, footer]
-            .spacing(12)
-            .padding(14)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    let mut layout = column![header].spacing(12).padding(14).height(Length::Fill);
+    if state.show_customization {
+        layout = layout.push(view_customization_bar(state));
+    }
+    layout = layout.push(body).push(footer);
+
+    container(layout)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-fn panel_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Color::from_rgb8(22, 27, 38).into()),
-        border: Border {
-            color: Color::from_rgb8(50, 60, 80),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
+fn nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let palette = theme.extended_palette();
+        let bg = if active {
+            if matches!(status, button::Status::Hovered) {
+                palette.primary.strong.color
+            } else {
+                palette.primary.base.color
+            }
+        } else if matches!(status, button::Status::Hovered) {
+            palette.secondary.base.color
+        } else {
+            palette.secondary.weak.color
+        };
+        let fg = if active {
+            palette.primary.base.text
+        } else {
+            palette.secondary.weak.text
+        };
+
+        button::Style {
+            background: Some(bg.into()),
+            text_color: fg,
+            border: Border {
+                color: panel_border(palette),
+                width: if active { 0.0 } else { 1.0 },
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
 fn view_header(state: &AppState) -> Element<'_, Message> {
+    let fonts = state.font_preset.font_set();
+    let base = state.font_size as f32;
+    let palette = state.theme.extended_palette();
     let (rx_bps, tx_bps) = state.total_rates();
-    let status_color = if state.connected {
-        Color::from_rgb8(56, 211, 153)
-    } else {
-        Color::from_rgb8(245, 158, 11)
-    };
+    let rx = rx_color(palette);
+    let tx = tx_color(palette);
+    let status_color = if state.connected { rx } else { tx };
 
     let tab_btn = |label: &'static str, mode: ViewMode| {
         let active = state.view_mode == mode;
-        button(text(label).size(13))
+        let label_font = if active {
+            fonts.ui_bold
+        } else {
+            fonts.ui_semibold
+        };
+        button(text(label).size(base + 0.5).font(label_font))
             .padding([6, 12])
-            .style(move |_theme, _status| button::Style {
-                background: Some(
-                    if active {
-                        Color::from_rgb8(56, 139, 253)
-                    } else {
-                        Color::from_rgb8(33, 40, 56)
-                    }
-                    .into(),
-                ),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
+            .style(nav_button_style(active))
             .on_press(Message::SwitchView(mode))
+    };
+
+    let customize_font = if state.show_customization {
+        fonts.ui_bold
+    } else {
+        fonts.ui_semibold
     };
 
     container(
         row![
             column![
-                text("MIZN").size(20).color(Color::from_rgb8(96, 165, 250)),
+                text("MIZN")
+                    .size(base + 10.0)
+                    .font(fonts.ui_bold)
+                    .color(accent_color(palette)),
                 text(format!("iface: {}  ·  {}", state.iface, state.status_message))
-                    .size(12)
+                    .size((base - 0.5).max(9.5))
+                    .font(fonts.mono)
                     .color(status_color),
             ]
-            .spacing(2),
+            .spacing(3),
             Space::with_width(Length::Fill),
             row![
                 text(format!("RX {}", format_rate(rx_bps)))
-                    .size(14)
-                    .color(Color::from_rgb8(56, 211, 153)),
+                    .size(base + 2.0)
+                    .font(fonts.mono_semibold)
+                    .color(rx),
                 text(format!("TX {}", format_rate(tx_bps)))
-                    .size(14)
-                    .color(Color::from_rgb8(245, 158, 11)),
+                    .size(base + 2.0)
+                    .font(fonts.mono_semibold)
+                    .color(tx),
             ]
             .spacing(18)
             .align_y(Alignment::Center),
@@ -240,6 +301,10 @@ fn view_header(state: &AppState) -> Element<'_, Message> {
                 tab_btn("[1] Overview", ViewMode::Default),
                 tab_btn("[2] Table", ViewMode::Table),
                 tab_btn("[3] Graph", ViewMode::Graph),
+                button(text("[C] Customize").size(base + 0.5).font(customize_font))
+                    .padding([6, 12])
+                    .style(nav_button_style(state.show_customization))
+                    .on_press(Message::ToggleCustomization),
             ]
             .spacing(6),
         ]
@@ -251,14 +316,220 @@ fn view_header(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ArrowDirection {
+    Left,
+    Right,
+}
+
+/// Vector left/right arrow icon for stepper buttons, independent of font glyph coverage.
+struct StepArrow {
+    direction: ArrowDirection,
+    stroke_width: f32,
+}
+
+impl canvas::Program<Message> for StepArrow {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let color = theme.extended_palette().secondary.base.text;
+
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let half_len = (bounds.width * 0.38).max(3.5);
+        let head = (half_len * 0.72).max(2.5);
+
+        let (tip_x, tail_x, wing_x) = match self.direction {
+            ArrowDirection::Left => (cx - half_len, cx + half_len, cx - half_len + head),
+            ArrowDirection::Right => (cx + half_len, cx - half_len, cx + half_len - head),
+        };
+
+        let arrow = Path::new(|b| {
+            b.move_to(Point::new(tail_x, cy));
+            b.line_to(Point::new(tip_x, cy));
+            b.move_to(Point::new(wing_x, cy - head));
+            b.line_to(Point::new(tip_x, cy));
+            b.line_to(Point::new(wing_x, cy + head));
+        });
+
+        frame.stroke(
+            &arrow,
+            Stroke::default()
+                .with_width(self.stroke_width)
+                .with_color(color)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+fn view_customization_bar(state: &AppState) -> Element<'_, Message> {
+    let fonts = state.font_preset.font_set();
+    let base = state.font_size as f32;
+    let palette = state.theme.extended_palette();
+    let label_color = muted_text(palette);
+
+    let step_btn = |label: &'static str, msg: Message| {
+        button(text(label).size(base).font(fonts.mono_semibold))
+            .padding([5, 9])
+            .style(button::secondary)
+            .on_press(msg)
+    };
+
+    let arrow_btn = |direction: ArrowDirection, msg: Message| {
+        let icon = canvas(StepArrow {
+            direction,
+            stroke_width: (base * 0.13).clamp(1.5, 2.2),
+        })
+        .width(Length::Fixed(base * 1.1))
+        .height(Length::Fixed((base * 1.3).round()));
+
+        button(icon)
+            .padding([5, 8])
+            .style(button::secondary)
+            .on_press(msg)
+    };
+
+    let theme_picker = pick_list(Theme::ALL, Some(&state.theme), Message::SelectTheme)
+        .font(fonts.ui)
+        .text_size(base)
+        .padding([5, 10])
+        .width(Length::Fixed(170.0));
+
+    let font_picker = pick_list(FontPreset::ALL, Some(state.font_preset), Message::SelectFont)
+        .font(fonts.ui)
+        .text_size(base)
+        .padding([5, 10])
+        .width(Length::Fixed(180.0));
+
+    let graph_btn_font = if state.show_graph_types {
+        fonts.ui_bold
+    } else {
+        fonts.ui_semibold
+    };
+
+    let main_row = row![
+        row![
+            text("Theme")
+                .size(base)
+                .font(fonts.ui_semibold)
+                .color(label_color),
+            arrow_btn(ArrowDirection::Left, Message::CycleTheme(-1)),
+            theme_picker,
+            arrow_btn(ArrowDirection::Right, Message::CycleTheme(1)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        Space::with_width(10),
+        row![
+            text("Font")
+                .size(base)
+                .font(fonts.ui_semibold)
+                .color(label_color),
+            arrow_btn(ArrowDirection::Left, Message::CycleFont(-1)),
+            font_picker,
+            arrow_btn(ArrowDirection::Right, Message::CycleFont(1)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        Space::with_width(10),
+        row![
+            text("Size")
+                .size(base)
+                .font(fonts.ui_semibold)
+                .color(label_color),
+            step_btn("-", Message::AdjustFontSize(-1)),
+            text(format!("{}px", state.font_size))
+                .size(base)
+                .font(fonts.mono_semibold)
+                .color(palette.background.weak.text),
+            step_btn("+", Message::AdjustFontSize(1)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        Space::with_width(10),
+        button(
+            text(format!("Graph Type: {}", state.graph_type))
+                .size(base)
+                .font(graph_btn_font),
+        )
+        .padding([5, 11])
+        .style(nav_button_style(state.show_graph_types))
+        .on_press(Message::ToggleGraphTypes),
+        Space::with_width(Length::Fill),
+        button(text("Reset").size(base).font(fonts.ui_semibold))
+            .padding([5, 12])
+            .style(button::secondary)
+            .on_press(Message::ResetCustomization),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut content = column![main_row].spacing(8);
+    if state.show_graph_types {
+        let mut type_buttons = row![
+            text("Graph Type")
+                .size(base)
+                .font(fonts.ui_semibold)
+                .color(label_color),
+            arrow_btn(ArrowDirection::Left, Message::CycleGraphType(-1)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        for &gt in GraphType::ALL {
+            let active = state.graph_type == gt;
+            let btn_font = if active {
+                fonts.ui_bold
+            } else {
+                fonts.ui_semibold
+            };
+            type_buttons = type_buttons.push(
+                button(text(gt.to_string()).size(base).font(btn_font))
+                    .padding([5, 10])
+                    .style(nav_button_style(active))
+                    .on_press(Message::SelectGraphType(gt)),
+            );
+        }
+
+        type_buttons = type_buttons.push(arrow_btn(ArrowDirection::Right, Message::CycleGraphType(1)));
+        content = content.push(type_buttons);
+    }
+
+    container(content)
+        .padding([8, 14])
+        .style(panel_style)
+        .width(Length::Fill)
+        .into()
+}
+
 fn view_graph(state: &AppState) -> Element<'_, Message> {
+    let fonts = state.font_preset.font_set();
+    let base = state.font_size as f32;
+    let palette = state.theme.extended_palette();
+
     container(
         column![
-            text("Throughput (RX / TX)")
-                .size(14)
-                .color(Color::from_rgb8(180, 195, 220)),
+            text(state.graph_type.panel_title())
+                .size(base + 2.0)
+                .font(fonts.ui_semibold)
+                .color(palette.background.weak.text),
             canvas(ThroughputGraph {
-                history: &state.history
+                history: &state.history,
+                telemetry: &state.telemetry,
+                graph_type: state.graph_type,
+                fonts,
+                font_size: base,
             })
             .width(Length::Fill)
             .height(Length::Fill),
@@ -273,15 +544,45 @@ fn view_graph(state: &AppState) -> Element<'_, Message> {
 }
 
 fn view_table(state: &AppState) -> Element<'_, Message> {
+    let fonts = state.font_preset.font_set();
+    let base = state.font_size as f32;
+    let header_size = (base - 1.0).max(9.5);
+    let pid_col_width = (base * 6.2).max(68.0);
+    let palette = state.theme.extended_palette();
+    let muted = muted_text(palette);
     let procs = state.sorted_processes();
 
     let header_row = row![
-        text("PID").size(12).width(Length::Fixed(64.0)).color(Color::from_rgb8(140, 155, 180)),
-        text("PROCESS").size(12).width(Length::FillPortion(2)).color(Color::from_rgb8(140, 155, 180)),
-        text("RX/s").size(12).width(Length::FillPortion(1)).color(Color::from_rgb8(56, 211, 153)),
-        text("TX/s").size(12).width(Length::FillPortion(1)).color(Color::from_rgb8(245, 158, 11)),
-        text("TOTAL").size(12).width(Length::FillPortion(1)).color(Color::from_rgb8(140, 155, 180)),
-        text("PEER").size(12).width(Length::FillPortion(2)).color(Color::from_rgb8(140, 155, 180)),
+        text("PID")
+            .size(header_size)
+            .font(fonts.ui_bold)
+            .width(Length::Fixed(pid_col_width))
+            .color(muted),
+        text("PROCESS")
+            .size(header_size)
+            .font(fonts.ui_bold)
+            .width(Length::FillPortion(2))
+            .color(muted),
+        text("RX/s")
+            .size(header_size)
+            .font(fonts.ui_bold)
+            .width(Length::FillPortion(1))
+            .color(rx_color(palette)),
+        text("TX/s")
+            .size(header_size)
+            .font(fonts.ui_bold)
+            .width(Length::FillPortion(1))
+            .color(tx_color(palette)),
+        text("TOTAL")
+            .size(header_size)
+            .font(fonts.ui_bold)
+            .width(Length::FillPortion(1))
+            .color(muted),
+        text("PEER")
+            .size(header_size)
+            .font(fonts.ui_bold)
+            .width(Length::FillPortion(2))
+            .color(muted),
     ]
     .spacing(8)
     .padding([4, 8]);
@@ -297,32 +598,55 @@ fn view_table(state: &AppState) -> Element<'_, Message> {
 
         let r = button(
             row![
-                text(p.process_identifier.to_string()).size(12).width(Length::Fixed(64.0)),
-                text(&p.process_nomenclature).size(12).width(Length::FillPortion(2)),
-                text(format_rate(p.reception_rate_bytes_per_second)).size(12).width(Length::FillPortion(1)),
-                text(format_rate(p.transmission_rate_bytes_per_second)).size(12).width(Length::FillPortion(1)),
-                text(format_bytes(total)).size(12).width(Length::FillPortion(1)),
-                text(peer).size(12).width(Length::FillPortion(2)),
+                text(p.process_identifier.to_string())
+                    .size(base)
+                    .font(fonts.mono)
+                    .width(Length::Fixed(pid_col_width)),
+                text(&p.process_nomenclature)
+                    .size(base + 0.5)
+                    .font(if selected { fonts.ui_semibold } else { fonts.ui })
+                    .width(Length::FillPortion(2)),
+                text(format_rate(p.reception_rate_bytes_per_second))
+                    .size(base)
+                    .font(fonts.mono)
+                    .width(Length::FillPortion(1)),
+                text(format_rate(p.transmission_rate_bytes_per_second))
+                    .size(base)
+                    .font(fonts.mono)
+                    .width(Length::FillPortion(1)),
+                text(format_bytes(total))
+                    .size(base)
+                    .font(fonts.mono)
+                    .width(Length::FillPortion(1)),
+                text(peer)
+                    .size(base)
+                    .font(fonts.mono)
+                    .width(Length::FillPortion(2)),
             ]
-            .spacing(8),
+            .spacing(8)
+            .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .padding([6, 8])
-        .style(move |_theme, _status| button::Style {
-            background: Some(
-                if selected {
-                    Color::from_rgb8(42, 58, 88)
-                } else {
-                    Color::from_rgb8(26, 32, 44)
-                }
-                .into(),
-            ),
-            text_color: Color::from_rgb8(226, 232, 240),
-            border: Border {
-                radius: 4.0.into(),
+        .style(move |theme: &Theme, status| {
+            let palette = theme.extended_palette();
+            let (bg, fg) = if selected {
+                (palette.primary.weak.color, palette.primary.weak.text)
+            } else if matches!(status, button::Status::Hovered) {
+                (palette.secondary.weak.color, palette.secondary.weak.text)
+            } else {
+                (palette.background.base.color, palette.background.base.text)
+            };
+
+            button::Style {
+                background: Some(bg.into()),
+                text_color: fg,
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
+            }
         })
         .on_press(Message::SelectRow(idx));
 
@@ -331,14 +655,17 @@ fn view_table(state: &AppState) -> Element<'_, Message> {
 
     let actions = row![
         text(format!("Active Processes ({})", procs.len()))
-            .size(14)
-            .color(Color::from_rgb8(180, 195, 220)),
+            .size(base + 2.0)
+            .font(fonts.ui_semibold)
+            .color(palette.background.weak.text),
         Space::with_width(Length::Fill),
-        button(text("[K] Kill").size(12))
+        button(text("[K] Kill").size(base).font(fonts.ui_semibold))
             .padding([4, 10])
+            .style(button::secondary)
             .on_press(Message::KillSelected),
-        button(text("[D] Drop IP").size(12))
+        button(text("[D] Drop IP").size(base).font(fonts.ui_semibold))
             .padding([4, 10])
+            .style(button::secondary)
             .on_press(Message::DropSelected),
     ]
     .spacing(8)
@@ -357,19 +684,25 @@ fn view_table(state: &AppState) -> Element<'_, Message> {
 }
 
 fn view_security(state: &AppState) -> Element<'_, Message> {
+    let fonts = state.font_preset.font_set();
+    let base = state.font_size as f32;
+    let palette = state.theme.extended_palette();
+
     let mut blocked_list = column![].spacing(4);
     if state.blocked_ips.is_empty() {
         blocked_list = blocked_list.push(
             text("No IPs currently blocked.")
-                .size(12)
-                .color(Color::from_rgb8(130, 145, 170)),
+                .size(base + 0.5)
+                .font(fonts.ui)
+                .color(muted_text(palette)),
         );
     } else {
         for (_, label) in state.blocked_ips.iter().rev() {
             blocked_list = blocked_list.push(
                 text(format!("• {label}"))
-                    .size(12)
-                    .color(Color::from_rgb8(248, 113, 113)),
+                    .size(base)
+                    .font(fonts.mono)
+                    .color(danger_color(palette)),
             );
         }
     }
@@ -378,14 +711,17 @@ fn view_security(state: &AppState) -> Element<'_, Message> {
         column![
             row![
                 text("Security & Blocked IPs")
-                    .size(14)
-                    .color(Color::from_rgb8(180, 195, 220)),
+                    .size(base + 2.0)
+                    .font(fonts.ui_semibold)
+                    .color(palette.background.weak.text),
                 Space::with_width(Length::Fill),
-                button(text("[B] Block Top IP").size(12))
+                button(text("[B] Block Top IP").size(base).font(fonts.ui_semibold))
                     .padding([4, 10])
+                    .style(button::secondary)
                     .on_press(Message::BlockTopIp),
-                button(text("[U] Unblock Last").size(12))
+                button(text("[U] Unblock Last").size(base).font(fonts.ui_semibold))
                     .padding([4, 10])
+                    .style(button::secondary)
                     .on_press(Message::UnblockLastIp),
             ]
             .spacing(8)
@@ -401,16 +737,22 @@ fn view_security(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
-fn view_footer(_state: &AppState) -> Element<'_, Message> {
+fn view_footer(state: &AppState) -> Element<'_, Message> {
+    let fonts = state.font_preset.font_set();
+    let base = state.font_size as f32;
+    let palette = state.theme.extended_palette();
+
     container(
         row![
-            text("[Q / Esc] Quit   [1/2/3] Views   [↑/↓] Select   [K] Kill   [D] Drop IP   [B] Block Top   [U] Unblock")
-                .size(12)
-                .color(Color::from_rgb8(140, 155, 180)),
+            text("[Q/Esc] Quit   [1/2/3] Views   [C] Customize   [G] Graph Type   [↑/↓] Select   [K] Kill   [D] Drop   [B] Block   [U] Unblock")
+                .size((base - 0.5).max(9.5))
+                .font(fonts.mono)
+                .color(muted_text(palette)),
             Space::with_width(Length::Fill),
             text("MIZN · iced GUI")
-                .size(12)
-                .color(Color::from_rgb8(96, 165, 250)),
+                .size(base)
+                .font(fonts.ui_semibold)
+                .color(accent_color(palette)),
         ]
         .align_y(Alignment::Center),
     )
