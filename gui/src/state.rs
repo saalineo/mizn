@@ -1,9 +1,93 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::Write;
+use std::path::PathBuf;
+use iced::Theme;
 use mizn_common::ipc::{IpcAddress, IpcCommand, IpcProcessMetrics, IpcState};
 use rkyv::ser::Serializer;
 
+use crate::fonts::FontPreset;
+
 const HISTORY_CAPACITY: usize = 120;
+pub const DEFAULT_FONT_SIZE: u16 = 12;
+pub const MIN_FONT_SIZE: u16 = 10;
+pub const MAX_FONT_SIZE: u16 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphType {
+    #[default]
+    Line,
+    Area,
+    Smooth,
+    Mirrored,
+    Stacked,
+    Bars,
+    Step,
+    TopTalkers,
+    ProtocolSplit,
+}
+
+impl GraphType {
+    pub const ALL: &'static [Self] = &[
+        Self::Line,
+        Self::Area,
+        Self::Smooth,
+        Self::Mirrored,
+        Self::Stacked,
+        Self::Bars,
+        Self::Step,
+        Self::TopTalkers,
+        Self::ProtocolSplit,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Line => "line",
+            Self::Area => "area",
+            Self::Smooth => "smooth",
+            Self::Mirrored => "mirrored",
+            Self::Stacked => "stacked",
+            Self::Bars => "bars",
+            Self::Step => "step",
+            Self::TopTalkers => "top-talkers",
+            Self::ProtocolSplit => "protocol-split",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|g| g.key() == key.trim())
+    }
+
+    pub fn panel_title(self) -> &'static str {
+        match self {
+            Self::Line => "Throughput (RX / TX) · Line",
+            Self::Area => "Throughput (RX / TX) · Area",
+            Self::Smooth => "Throughput (RX / TX) · Smooth",
+            Self::Mirrored => "Throughput (RX / TX) · Mirrored",
+            Self::Stacked => "Throughput (RX / TX) · Stacked",
+            Self::Bars => "Throughput (RX / TX) · Bars",
+            Self::Step => "Throughput (RX / TX) · Step",
+            Self::TopTalkers => "Top Talkers (Live Processes)",
+            Self::ProtocolSplit => "Protocol Split (TCP vs UDP)",
+        }
+    }
+}
+
+impl fmt::Display for GraphType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Line => write!(f, "Line"),
+            Self::Area => write!(f, "Area"),
+            Self::Smooth => write!(f, "Smooth"),
+            Self::Mirrored => write!(f, "Mirrored"),
+            Self::Stacked => write!(f, "Stacked"),
+            Self::Bars => write!(f, "Bars"),
+            Self::Step => write!(f, "Step"),
+            Self::TopTalkers => write!(f, "Top Talkers"),
+            Self::ProtocolSplit => write!(f, "TCP / UDP"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -27,6 +111,12 @@ pub struct AppState {
     pub connected: bool,
     pub status_message: String,
     pub history: VecDeque<ThroughputSample>,
+    pub theme: Theme,
+    pub font_preset: FontPreset,
+    pub font_size: u16,
+    pub graph_type: GraphType,
+    pub show_customization: bool,
+    pub show_graph_types: bool,
 }
 
 impl AppState {
@@ -48,6 +138,8 @@ impl AppState {
                 .unwrap_or_else(|| "unknown".to_string())
         });
 
+        let prefs = Preferences::load();
+
         Self {
             telemetry: IpcState::default(),
             blocked_ips: VecDeque::with_capacity(64),
@@ -57,6 +149,12 @@ impl AppState {
             connected: false,
             status_message: "Connecting to /run/miznd.sock...".to_string(),
             history: VecDeque::with_capacity(HISTORY_CAPACITY),
+            theme: prefs.theme,
+            font_preset: prefs.font_preset,
+            font_size: prefs.font_size,
+            graph_type: prefs.graph_type,
+            show_customization: false,
+            show_graph_types: false,
         }
     }
 
@@ -199,6 +297,77 @@ impl AppState {
         }
     }
 
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.save_preferences();
+    }
+
+    pub fn cycle_theme(&mut self, delta: isize) {
+        let len = Theme::ALL.len() as isize;
+        let current = Theme::ALL
+            .iter()
+            .position(|t| t == &self.theme)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.set_theme(Theme::ALL[next].clone());
+    }
+
+    pub fn set_font_preset(&mut self, preset: FontPreset) {
+        self.font_preset = preset;
+        self.save_preferences();
+    }
+
+    pub fn cycle_font(&mut self, delta: isize) {
+        let len = FontPreset::ALL.len() as isize;
+        let current = FontPreset::ALL
+            .iter()
+            .position(|f| *f == self.font_preset)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.set_font_preset(FontPreset::ALL[next]);
+    }
+
+    pub fn adjust_font_size(&mut self, delta: i16) {
+        let next = (self.font_size as i16 + delta).clamp(MIN_FONT_SIZE as i16, MAX_FONT_SIZE as i16) as u16;
+        if next != self.font_size {
+            self.font_size = next;
+            self.save_preferences();
+        }
+    }
+
+    pub fn set_graph_type(&mut self, graph_type: GraphType) {
+        self.graph_type = graph_type;
+        self.save_preferences();
+    }
+
+    pub fn cycle_graph_type(&mut self, delta: isize) {
+        let len = GraphType::ALL.len() as isize;
+        let current = GraphType::ALL
+            .iter()
+            .position(|g| *g == self.graph_type)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.set_graph_type(GraphType::ALL[next]);
+    }
+
+    pub fn reset_customization(&mut self) {
+        self.theme = Theme::TokyoNightStorm;
+        self.font_preset = FontPreset::default();
+        self.font_size = DEFAULT_FONT_SIZE;
+        self.graph_type = GraphType::default();
+        self.save_preferences();
+    }
+
+    fn save_preferences(&self) {
+        Preferences {
+            theme: self.theme.clone(),
+            font_preset: self.font_preset,
+            font_size: self.font_size,
+            graph_type: self.graph_type,
+        }
+        .save();
+    }
+
     pub fn block_top_ip(&mut self) {
         if let Some(ip) = self
             .telemetry
@@ -217,4 +386,149 @@ pub fn decode_state(bytes: &[u8]) -> Result<IpcState, String> {
         .map_err(|error| format!("validation failed: {error}"))?;
     rkyv::Deserialize::deserialize(archived, &mut rkyv::Infallible)
         .map_err(|error| format!("deserialization failed: {error:?}"))
+}
+
+#[derive(Debug, Clone)]
+struct Preferences {
+    theme: Theme,
+    font_preset: FontPreset,
+    font_size: u16,
+    graph_type: GraphType,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            theme: Theme::TokyoNightStorm,
+            font_preset: FontPreset::default(),
+            font_size: DEFAULT_FONT_SIZE,
+            graph_type: GraphType::default(),
+        }
+    }
+}
+
+impl Preferences {
+    fn config_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("mizn").join("gui.conf"))
+    }
+
+    fn parse(raw: &str) -> Self {
+        let mut prefs = Self::default();
+        for line in raw.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "theme" => {
+                    if let Some(theme) = Theme::ALL.iter().find(|t| t.to_string() == value) {
+                        prefs.theme = theme.clone();
+                    }
+                }
+                "font" => {
+                    if let Some(preset) = FontPreset::from_key(value) {
+                        prefs.font_preset = preset;
+                    }
+                }
+                "font_size" => {
+                    if let Ok(size) = value.parse::<u16>() {
+                        prefs.font_size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                    }
+                }
+                "graph_type" => {
+                    if let Some(graph_type) = GraphType::from_key(value) {
+                        prefs.graph_type = graph_type;
+                    }
+                }
+                _ => {}
+            }
+        }
+        prefs
+    }
+
+    fn serialize(&self) -> String {
+        format!(
+            "theme={}\nfont={}\nfont_size={}\ngraph_type={}\n",
+            self.theme,
+            self.font_preset.key(),
+            self.font_size,
+            self.graph_type.key()
+        )
+    }
+
+    fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        std::fs::read_to_string(path)
+            .map(|raw| Self::parse(&raw))
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let _ = std::fs::write(path, self.serialize());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_round_trip_and_clamp() {
+        let prefs = Preferences {
+            theme: Theme::CatppuccinMocha,
+            font_preset: FontPreset::AdwaitaMono,
+            font_size: 14,
+            graph_type: GraphType::Mirrored,
+        };
+        let parsed = Preferences::parse(&prefs.serialize());
+        assert_eq!(parsed.theme, Theme::CatppuccinMocha);
+        assert_eq!(parsed.font_preset, FontPreset::AdwaitaMono);
+        assert_eq!(parsed.font_size, 14);
+        assert_eq!(parsed.graph_type, GraphType::Mirrored);
+
+        let clamped = Preferences::parse("theme=Unknown\nfont=unknown\nfont_size=99\ngraph_type=nope\n");
+        assert_eq!(clamped.theme, Theme::TokyoNightStorm);
+        assert_eq!(clamped.font_preset, FontPreset::OpenSansFira);
+        assert_eq!(clamped.font_size, MAX_FONT_SIZE);
+        assert_eq!(clamped.graph_type, GraphType::Line);
+    }
+
+    #[test]
+    fn cycling_wraps_around() {
+        let mut state = AppState {
+            telemetry: IpcState::default(),
+            blocked_ips: VecDeque::new(),
+            iface: "eth0".to_string(),
+            view_mode: ViewMode::Default,
+            selected_index: 0,
+            connected: false,
+            status_message: String::new(),
+            history: VecDeque::new(),
+            theme: Theme::ALL[0].clone(),
+            font_preset: FontPreset::ALL[0],
+            font_size: DEFAULT_FONT_SIZE,
+            graph_type: GraphType::ALL[0],
+            show_customization: false,
+            show_graph_types: false,
+        };
+        state.cycle_theme(-1);
+        assert_eq!(state.theme, Theme::ALL[Theme::ALL.len() - 1]);
+        state.cycle_font(-1);
+        assert_eq!(state.font_preset, FontPreset::ALL[FontPreset::ALL.len() - 1]);
+        state.cycle_graph_type(-1);
+        assert_eq!(state.graph_type, GraphType::ALL[GraphType::ALL.len() - 1]);
+    }
 }
